@@ -1,0 +1,13 @@
+[package]
+name = "fixpack-mcp"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+fixpack-core = { path = "../fixpack-core" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+zip = { version = "2", default-features = false, features = ["deflate"] }

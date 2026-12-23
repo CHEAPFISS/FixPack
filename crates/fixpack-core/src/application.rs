@@ -1,0 +1,383 @@
+//! Application scenario: load a pack and analyze it together with an optional
+//! `fixpack-index.json`, apply stored AI/user decisions and save new ones.
+//! Orchestration only; rules live in `domain`.
+
+use std::path::Path;
+
+use thiserror::Error;
+
+use crate::adapters::index::{self, IndexLoadError};
+use crate::adapters::pack::{self, PackLoadError};
+use crate::adapters::review::{self, ReviewError};
+use crate::domain::analysis::{self, ModNode, PackAnalysis};
+use crate::domain::items::{
+    ItemIndex, ItemIndexErrorKind, ItemIndexInput, ItemIndexView, ModRef, OverlapConfidence,
+};
+use crate::domain::metadata::LoaderKind;
+use crate::domain::overlap_review::{
+    apply_manual_decisions, apply_review, candidate_exists, index_candidate_id, rule_candidate_id,
+    ReviewEntry, ReviewVerdict, SuggestedPair,
+};
+use crate::domain::pack::PackInfo;
+
+/// Errors of the import scenario as a whole; index errors are not part of it
+/// (they are reported inside [`PackAnalysis::items`]).
+#[derive(Debug, Error)]
+pub enum ImportError {
+    #[error("Путь не найден: {0}")]
+    NotFound(String),
+    #[error("Формат не поддерживается: {0}")]
+    UnsupportedFormat(String),
+    #[error("Ошибка чтения: {0}")]
+    Io(String),
+    #[error("Ошибка проверки ИИ: {0}")]
+    Review(String),
+    #[error("Ошибка ручного решения: {0}")]
+    Manual(String),
+}
+
+/// Optional inputs for the analyze scenario.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LoadOptions<'a> {
+    /// Explicit `fixpack-index.json` path; when `None` the index is searched
+    /// near the pack as usual.
+    pub index_path: Option<&'a Path>,
+    /// App cache root for parsed-index and jar-metadata cache files.
+    pub cache_dir: Option<&'a Path>,
+}
+
+/// Loads a pack from `path`, picks up an optional index file and runs the pure
+/// analysis. A missing or broken index never fails the import: its error is
+/// carried in `items` so the rest of the report still works.
+pub fn load_and_analyze(path: &Path) -> Result<PackAnalysis, ImportError> {
+    load_and_analyze_with_options(path, LoadOptions::default())
+}
+
+pub fn load_and_analyze_with_options(
+    path: &Path,
+    options: LoadOptions<'_>,
+) -> Result<PackAnalysis, ImportError> {
+    let loaded = pack::load_pack(path, options.cache_dir).map_err(map_load_error)?;
+
+    let index_path = options
+        .index_path
+        .map(Path::to_path_buf)
+        .or_else(|| index::find_index_file(path));
+    let source_path = index_path.as_ref().map(|path| path.display().to_string());
+    let mut loaded_index = None;
+    let mut error_kind = None;
+    let mut error = None;
+    if let Some(index_path) = index_path.as_deref() {
+        match index::load_index_with_cache(index_path, options.cache_dir) {
+            Ok(index) => loaded_index = Some(index),
+            Err(caught) => {
+                error_kind = Some(match &caught {
+                    IndexLoadError::UnsupportedVersion(..) => {
+                        ItemIndexErrorKind::UnsupportedVersion
+                    }
+                    IndexLoadError::Parse(_) => ItemIndexErrorKind::Parse,
+                    IndexLoadError::Io(_) => ItemIndexErrorKind::Io,
+                });
+                error = Some(caught.to_string());
+            }
+        }
+    }
+
+    let version_warning = loaded_index
+        .as_ref()
+        .and_then(|index| version_warning(&loaded.info, index));
+
+    let mut analysis = analysis::analyze_with_items(
+        &loaded,
+        ItemIndexInput {
+            index: loaded_index.as_ref(),
+            source_path,
+            error_kind,
+            error,
+            version_warning,
+        },
+    );
+    if let Some(review_path) = review::find_review_file(path) {
+        match review::load_review(&review_path) {
+            Ok(review) => {
+                apply_review(&mut analysis.items, &analysis.mods, &review);
+            }
+            Err(caught) => analysis.items.review_warnings.push(format!(
+                "Файл вердиктов ИИ {} пропущен: {caught}.",
+                review_path.display()
+            )),
+        }
+    }
+    if let Some(manual_path) = review::find_manual_decisions_file(path) {
+        match review::load_manual_decisions(&manual_path) {
+            Ok(manual) => {
+                apply_manual_decisions(&mut analysis.items, &manual);
+            }
+            Err(caught) => analysis.items.review_warnings.push(format!(
+                "Файл ручных решений {} пропущен: {caught}.",
+                manual_path.display()
+            )),
+        }
+    }
+    Ok(analysis)
+}
+
+/// Saves or clears (`None`) a user decision and re-runs the analysis so the
+/// returned payload reflects the new precedence: user > AI > rules.
+pub fn save_overlap_decision(
+    path: &Path,
+    candidate_id: &str,
+    verdict: Option<ReviewVerdict>,
+) -> Result<PackAnalysis, ImportError> {
+    save_overlap_decision_with_options(path, candidate_id, verdict, LoadOptions::default())
+}
+
+pub fn save_overlap_decision_with_options(
+    path: &Path,
+    candidate_id: &str,
+    verdict: Option<ReviewVerdict>,
+    options: LoadOptions<'_>,
+) -> Result<PackAnalysis, ImportError> {
+    review::save_manual_decision(path, candidate_id, verdict)
+        .map_err(|error| ImportError::Manual(error.to_string()))?;
+    load_and_analyze_with_options(path, options)
+}
+
+/// Saves or replaces an AI verdict for a known rule/index candidate, then
+/// returns the refreshed analysis. User decisions still take precedence.
+pub fn save_ai_verdict_with_options(
+    path: &Path,
+    candidate_id: &str,
+    verdict: ReviewVerdict,
+    reason: &str,
+    confidence: Option<OverlapConfidence>,
+    category: Option<&str>,
+    options: LoadOptions<'_>,
+) -> Result<PackAnalysis, ImportError> {
+    let candidate_id = candidate_id.trim();
+    let reason = reason.trim();
+    if candidate_id.is_empty() {
+        return Err(invalid_entry("пустой ID кандидата"));
+    }
+    if reason.is_empty() {
+        return Err(invalid_entry(format!(
+            "пустое обоснование для «{candidate_id}»"
+        )));
+    }
+    let analysis = load_and_analyze_with_options(path, options)?;
+    if !candidate_exists(&analysis.items, candidate_id) {
+        return Err(invalid_entry(format!(
+            "неизвестный кандидат «{candidate_id}»"
+        )));
+    }
+    review::save_ai_verdict(
+        path,
+        ReviewEntry {
+            candidate_id: candidate_id.to_string(),
+            verdict,
+            reason: reason.to_string(),
+            confidence,
+            category: category
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+        },
+    )
+    .map_err(map_review_error)?;
+    load_and_analyze_with_options(path, options)
+}
+
+/// Removes an AI verdict from storage for a known candidate and re-runs the
+/// analysis (falling back to rules or a user decision).
+pub fn clear_ai_verdict_with_options(
+    path: &Path,
+    candidate_id: &str,
+    options: LoadOptions<'_>,
+) -> Result<PackAnalysis, ImportError> {
+    let candidate_id = candidate_id.trim();
+    if candidate_id.is_empty() {
+        return Err(invalid_entry("пустой ID кандидата"));
+    }
+    let analysis = load_and_analyze_with_options(path, options)?;
+    if !candidate_exists(&analysis.items, candidate_id) {
+        return Err(invalid_entry(format!(
+            "неизвестный кандидат «{candidate_id}»"
+        )));
+    }
+    review::remove_ai_verdict(path, candidate_id).map_err(map_review_error)?;
+    load_and_analyze_with_options(path, options)
+}
+
+/// Saves or replaces an AI-proposed pair of existing, distinct mods that has
+/// no exact candidate yet.
+#[allow(clippy::too_many_arguments)]
+pub fn save_ai_suggested_pair_with_options(
+    path: &Path,
+    first_mod_id: &str,
+    second_mod_id: &str,
+    verdict: ReviewVerdict,
+    reason: &str,
+    confidence: Option<OverlapConfidence>,
+    category: Option<&str>,
+    options: LoadOptions<'_>,
+) -> Result<PackAnalysis, ImportError> {
+    if verdict == ReviewVerdict::Different {
+        return Err(invalid_entry(
+            "suggestedPairs не поддерживают вердикт different",
+        ));
+    }
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(invalid_entry("пустое обоснование предложенной пары"));
+    }
+    let analysis = load_and_analyze_with_options(path, options)?;
+    let first = canonical_mod_id(&analysis.mods, first_mod_id).ok_or_else(|| {
+        invalid_entry(format!("мод «{}» не найден в сборке", first_mod_id.trim()))
+    })?;
+    let second = canonical_mod_id(&analysis.mods, second_mod_id).ok_or_else(|| {
+        invalid_entry(format!("мод «{}» не найден в сборке", second_mod_id.trim()))
+    })?;
+    if first.eq_ignore_ascii_case(&second) {
+        return Err(invalid_entry(
+            "предложенная пара должна состоять из двух разных модов",
+        ));
+    }
+    if let Some(existing) = pair_candidate_id(&analysis.items, &first, &second) {
+        return Err(invalid_entry(format!(
+            "пара уже есть среди кандидатов ({existing})"
+        )));
+    }
+    let (first, second) = if first.to_ascii_lowercase() <= second.to_ascii_lowercase() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    review::save_suggested_pair(
+        path,
+        SuggestedPair {
+            mods: vec![first, second],
+            verdict,
+            reason: reason.to_string(),
+            confidence,
+            category: category
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+        },
+    )
+    .map_err(map_review_error)?;
+    load_and_analyze_with_options(path, options)
+}
+
+/// Removes an AI-proposed pair matched by its two mod ids (any order).
+pub fn remove_ai_suggested_pair_with_options(
+    path: &Path,
+    first_mod_id: &str,
+    second_mod_id: &str,
+    options: LoadOptions<'_>,
+) -> Result<PackAnalysis, ImportError> {
+    let (first_mod_id, second_mod_id) = (first_mod_id.trim(), second_mod_id.trim());
+    if first_mod_id.is_empty()
+        || second_mod_id.is_empty()
+        || first_mod_id.eq_ignore_ascii_case(second_mod_id)
+    {
+        return Err(invalid_entry(
+            "предложенная пара должна состоять из двух разных непустых модов",
+        ));
+    }
+    let removed = review::remove_suggested_pair(path, first_mod_id, second_mod_id)
+        .map_err(map_review_error)?;
+    if !removed {
+        return Err(invalid_entry(format!(
+            "предложенная пара «{first_mod_id}» и «{second_mod_id}» не найдена"
+        )));
+    }
+    load_and_analyze_with_options(path, options)
+}
+
+fn invalid_entry(message: impl Into<String>) -> ImportError {
+    map_review_error(ReviewError::InvalidEntry(message.into()))
+}
+
+fn map_review_error(error: ReviewError) -> ImportError {
+    ImportError::Review(error.to_string())
+}
+
+fn canonical_mod_id(mods: &[ModNode], id: &str) -> Option<String> {
+    let wanted = id.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    mods.iter()
+        .find(|node| node.mod_id.eq_ignore_ascii_case(wanted))
+        .map(|node| node.mod_id.clone())
+}
+
+fn pair_candidate_id(view: &ItemIndexView, first: &str, second: &str) -> Option<String> {
+    for similarity in &view.index_similarities {
+        if pair_matches_mods(&similarity.mods, first, second) {
+            return Some(index_candidate_id(
+                &similarity.mods[0].mod_id,
+                &similarity.mods[1].mod_id,
+            ));
+        }
+    }
+    for overlap in &view.functional_overlaps {
+        let has_first = overlap
+            .mods
+            .iter()
+            .any(|item| item.mod_id.eq_ignore_ascii_case(first));
+        let has_second = overlap
+            .mods
+            .iter()
+            .any(|item| item.mod_id.eq_ignore_ascii_case(second));
+        if has_first && has_second {
+            return Some(rule_candidate_id(&overlap.category));
+        }
+    }
+    None
+}
+
+fn pair_matches_mods(mods: &[ModRef], first: &str, second: &str) -> bool {
+    if mods.len() != 2 {
+        return false;
+    }
+    let (a, b) = (&mods[0].mod_id, &mods[1].mod_id);
+    (a.eq_ignore_ascii_case(first) && b.eq_ignore_ascii_case(second))
+        || (a.eq_ignore_ascii_case(second) && b.eq_ignore_ascii_case(first))
+}
+
+/// Non-fatal warning when the index was generated for another Minecraft or
+/// loader version than the pack itself.
+fn version_warning(pack: &PackInfo, index: &ItemIndex) -> Option<String> {
+    if let (Some(pack_mc), Some(index_mc)) = (&pack.minecraft_version, &index.minecraft_version) {
+        if pack_mc != index_mc {
+            return Some(format!(
+                "Индекс собран для Minecraft {index_mc}, а сборка — для {pack_mc}. Пересоздайте индекс командой /fixpack export."
+            ));
+        }
+    }
+    if let Some(index_loader) = &index.loader {
+        let expected = match pack.loader {
+            LoaderKind::NeoForge => Some("neoforge"),
+            LoaderKind::Fabric => Some("fabric"),
+            LoaderKind::Unknown => None,
+        };
+        if let Some(expected) = expected {
+            if !index_loader.eq_ignore_ascii_case(expected) {
+                return Some(format!(
+                    "Индекс собран для загрузчика «{index_loader}», а сборка использует «{expected}». Пересоздайте индекс командой /fixpack export."
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn map_load_error(error: PackLoadError) -> ImportError {
+    match error {
+        PackLoadError::NotFound(message) => ImportError::NotFound(message),
+        PackLoadError::Unsupported(message) => ImportError::UnsupportedFormat(message),
+        PackLoadError::Io(message) => ImportError::Io(message),
+    }
+}

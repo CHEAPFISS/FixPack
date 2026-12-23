@@ -1,0 +1,11 @@
+node_modules/
+dist/
+target/
+src-tauri/gen/
+*.log
+.DS_Store
+.codegraph/
+.idea/
+*.iml
+tools/fixpack-export/**/build/
+tools/fixpack-export/**/.gradle/

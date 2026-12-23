@@ -1,0 +1,221 @@
+# AGENTS.md — FixPack
+
+## О проекте
+
+FixPack — приложение для ручного и ИИ-ассистентского создания и редактирования сборок
+Minecraft: граф модов и зависимостей, поиск конфликтов, просмотр предметов/рецептов,
+редактор цепочек квестов.
+
+Текущий этап — **MVP 1: импорт сборки + граф модов**. Реализован локальный анализ:
+инстансы Prism/MultiMC и папки с модами (NeoForge, Fabric), граф зависимостей,
+статический отчёт проблем, индекс предметов/рецептов, эвристики повторов функционала,
+MCP-сервер для вердиктов ИИ, ручные решения пользователя, экспорт отчёта.
+
+## Стек
+
+- **Ядро:** Rust (`crates/fixpack-core`), без зависимости от Tauri и UI.
+- **MCP-сервер:** Rust (`crates/fixpack-mcp`), stdio (JSON-RPC 2.0) + запасной HTTP-режим;
+  зависит только от `fixpack-core` и `serde_json`.
+- **Оболочка:** Tauri 2 (`src-tauri`), IPC-команды + диалоги.
+- **UI:** React 19 + TypeScript + Vite, граф на `@xyflow/react`.
+- **Пакетный менеджер:** pnpm. Запуск Tauri — `cargo tauri` (CLI установлен глобально).
+
+## Структура
+
+```
+README.md                  # обзор, быстрый старт, ограничения
+crates/fixpack-core/       # всё, что не зависит от Tauri
+  src/domain/              # чистые сущности и правила, без I/O
+    version.rs             # VersionRange: Maven-диапазоны (NeoForge) и Fabric-предикаты
+    metadata.rs            # LoaderKind, DependencyKind, Dependency, JarFingerprint, ModDescriptor
+    pack.rs                # PackInfo, PackMod, LoadedPack, PackFormat
+    issue.rs               # Issue, IssueKind, Severity
+    analysis.rs            # analyze/analyze_with_items -> PackAnalysis
+    items.rs               # дубли, правила CATEGORIES, jar-сигнатуры, Jaccard, IndexSimilarity
+    overlap_review.rs      # вердикты ИИ: ReviewVerdict, OverlapReview, apply_review
+  src/adapters/            # чтение файлов и внешних форматов
+    pack.rs                # детект формата, чтение mmc-pack.json, список jar
+    jar.rs                 # чтение jar (zip), загрузчик, Jar-in-Jar, JarFingerprint, кэш метаданных
+    fabric.rs              # парсер fabric.mod.json
+    neoforge.rs            # парсер META-INF/(neoforge.)mods.toml
+    index.rs               # поиск/чтение fixpack-index.json, кэш по sha1
+    review.rs              # чтение/запись fixpack-overlaps-review/manual.json
+    sha1.rs                # потоковый SHA-1 для ключей кэша (не для безопасности)
+  src/application.rs       # сценарии load_and_analyze*, save_ai_*, save_overlap_decision*
+  src/lib.rs               # публичные реэкспорты fixpack-core
+  tests/                   # интеграционные тесты через временные фикстуры
+crates/fixpack-mcp/        # MCP-сервер (stdio + HTTP fallback), только транспорт
+  src/lib.rs               # JSON-RPC диспетчер, инструменты, HTTP-транспорт
+  src/main.rs              # CLI: --pack, --index, --cache-dir, --http
+  tests/mcp.rs             # тесты протокола, инструментов, HTTP и stdio
+src-tauri/                 # композиция: Tauri-команды, capabilities, конфиг, app-cache
+  src/lib.rs               # analyze_pack, save_overlap_decision, save_report
+src/                       # React-фронтенд
+  lib/types.ts             # типы ответа ядра (синхронны с serde camelCase)
+  lib/ipc.ts               # все вызовы invoke/диалогов — только здесь
+  lib/layout.ts            # раскладка графа (слои по глубине зависимостей)
+  lib/format.ts            # русские подписи, склонения
+  lib/report.ts            # Markdown/JSON отчёт
+  components/              # Welcome, PackHeader, ModGraph, ModNodeView, ModsTab,
+                           # ModDetails, ItemsTab, OverlapsTab, IssuesTab
+  App.tsx, styles.css
+tools/fixpack-export/      # NeoForge-мод /fixpack export (1.20.1 и 1.21.1) + README
+docs/                      # PLAN.md, INDEX_FORMAT.md, OVERLAP_REVIEW_FORMAT.md, MCP.md, ARCHITECTURE.md
+```
+
+## Границы слоёв
+
+Зависимости направлены только внутрь: `adapters → domain`, `application → adapters + domain`,
+`src-tauri → fixpack-core`, `fixpack-mcp → fixpack-core`.
+
+- `domain/*` не импортирует adapters, application, Tauri, serde_json/zip/toml и не делает I/O.
+  Serde-производные на выходных DTO допустимы, но без логики сериализации.
+- `adapters/*` превращает файлы в доменные типы; ошибки адаптеров (`PackLoadError`, `JarError`,
+  `IndexLoadError`, `ReviewError`) не протекают наружу — `application` мапит их в `ImportError`
+  (ошибки индекса не валят импорт: попадают в `ItemIndexView.error`/`error_kind`).
+- `application.rs` — сценарии `load_and_analyze*`, `save_ai_verdict*`,
+  `save_ai_suggested_pair*`, `save_overlap_decision*`; оркестрация без бизнес-правил.
+- `crates/fixpack-mcp` — транспортная оболочка (JSON-RPC, инструменты, HTTP); только вызывает
+  сценарии `fixpack-core`, логики анализа не содержит.
+- `src-tauri` — только тонкие команды, app-cache root для кэшей индекса и jar, регистрация
+  плагинов, без логики анализа.
+- Фронтенд не знает о Rust-модулях, только о JSON-типах из `src/lib/types.ts`.
+  При изменении serde-структур обновляй `types.ts` синхронно.
+
+## Команды
+
+```bash
+pnpm install              # зависимости фронтенда
+pnpm tauri dev            # запуск приложения (Vite + Tauri)
+pnpm dev                  # только Vite (без Tauri IPC не работает анализ)
+pnpm build                # tsc --noEmit + vite build
+cargo test -p fixpack-core
+cargo build -p fixpack-mcp
+cargo test -p fixpack-mcp
+cargo check -p fixpack    # компиляция Tauri-оболочки
+cargo check -p fixpack-mcp
+cargo fmt --all -- --check
+cargo tauri build         # сборка бандла
+```
+
+Перед завершением правок: `pnpm build` (если менялся фронтенд) и
+`cargo test -p fixpack-core` (если менялось ядро). Для изменений в `fixpack-mcp`
+дополнительно `cargo test -p fixpack-mcp` и `cargo check -p fixpack-mcp`; для `src-tauri` —
+`cargo check -p fixpack`.
+
+## Соглашения
+
+- Идентификаторы, имена файлов и код — на английском.
+- UI, сообщения об ошибках и `Issue.message` — на русском.
+- Ошибки — явные enum-типы (`ImportError`, `PackLoadError`, `JarError`, `IndexLoadError`,
+  `ReviewError`), не строки-заглушки.
+- Неизвестные версии/диапазоны не должны давать ложных конфликтов: `VersionRange::Unparsed`
+  и `None` в `matches()` означают «проверить нельзя», а не «не подходит».
+- Встроенные цели зависимостей (`minecraft`, `neoforge`/`forge`, `fabricloader`, `java`)
+  не считаются модами и проверяются по версии из `mmc-pack.json`, если она известна.
+- Минимальный дифф, без мёртвого кода, закомментированных блоков и TODO без пометки.
+- Новые зависимости (cargo/pnpm) — только с согласия пользователя.
+- Секреты (будущий API-ключ CurseForge) — только в OS keyring, не в конфигах и не в git.
+
+## Реализовано (v0.1-прототип)
+
+- Детект: инстанс Prism/MultiMC (`mmc-pack.json` + `minecraft/mods`), папка с `mods/`,
+  папка с jar-файлами. `.mrpack` и CurseForge zip распознаются, но пока возвращают
+  понятную ошибку «следующий этап».
+- Парсеры `fabric.mod.json` (`depends`, `recommends`, `suggests`, `breaks`, `conflicts`,
+  `provides`) и NeoForge `mods.toml` (`[[mods]]`, `[[dependencies.<id>]]`, подстановка
+  `${file.jarVersion}` из `MANIFEST.MF`).
+- Jar-in-Jar: Fabric `jars[].file` / `META-INF/jars/*.jar`, NeoForge
+  `META-INF/jarjar/metadata.json` (`jars[].path`) с рекурсией до 5 уровней. Вложенные моды
+  закрывают зависимости (по id и `provides`), но не показываются узлами графа: ребро идёт
+  к родительскому моду, а в карточке зависимости указан вложенный провайдер. Jar-обёртки
+  без собственных метаданных (`*-all.jar`, `*-standalone.jar`) поднимают вложенные моды
+  до обычных.
+- Диапазоны версий: Maven (`[1.20.1,1.21)`, `[21.1,)`, `[1.0]`, объединения, `*`;
+  версия без скобок — мягкое требование, подходящее к любой версии; сравнение как в
+  Maven `ComparableVersion`, включая вложенные списки после `-`; для NeoForge на
+  Minecraft 1.21.1 учтена `VersionSupportMatrix` для `minecraft` 1.21 и `neoforge`
+  21.0.166 и Fabric-предикаты (`>=`, `<`, `^`, `~`, `x`-wildcard, `||`, `!=`).
+- Анализ: missing dependency, version mismatch, declared incompatible/discouraged,
+  duplicate modId, loader mismatch, неопознанные/нечитаемые jar.
+- Индекс предметов/рецептов: export-мод (`tools/fixpack-export/`, команда `/fixpack export`)
+  пишет `fixpack-index.json`; приложение находит его в инстансе или берёт выбранный
+  пользователем файл, показывает вкладку «Предметы» (поиск по id/названию/тегам, фильтр
+  по моду, карточка с тегами и рецептами «как получить»/«где используется»). Разобранный
+  индекс кэшируется по SHA-1 содержимого (`adapters/index.rs`, `LoadOptions.cache_dir`;
+  Tauri передаёт `<app-cache>/fixpack`, кэш индекса — `index/<sha1>.json`), а метаданные
+  jar с вложенными модами — в `jars/<sha1>-<loader>.json` (`adapters/jar.rs`). Без индекса
+  анализ сборки работает как раньше.
+- Повторы функционала:
+  - дубли предметов по нормализованному имени и дубли рецептов по типу+выходам+ингредиентам
+    (только между разными модами);
+  - правила по каталогу `CATEGORIES` (`known_ids` и ключевые слова в id/имени; описания
+    не читаются; аддоны `<известный id>_*` и библиотеки пропускаются) — `functionalOverlaps`;
+  - сигнатуры jar (`adapters/jar.rs::jar_fingerprint`, `metadata::JarFingerprint`):
+    не-vendored пакеты классов, пространства ресурсов `assets/data`, имена рецептов,
+    mixin-конфиги (до 64 значений каждого вида; только central directory, без распаковки) —
+    `find_jar_overlaps` добавляет пары `jar:<a>:<b>` в `functionalOverlaps` (общие ≥2 пакета
+    или ≥1 пакет + ≥2 рецепта/mixin/пространство; `medium`, до 50 пар);
+  - пересечения по данным индекса `indexSimilarities` (IDF-взвешенный Jaccard): общие теги
+    (≥2), токены предметов (id path + слова имени, ≥3), токены шаблонов рецептов
+    (`type:`/`out:`/`tag:`/`item:`, ≥3), порог сигнала 0.30, до 50 пар; это эвристика
+    `medium`, не `Issue`.
+- ИИ-проверка повторов (1C) без сети и ключей — MCP-сервер `crates/fixpack-mcp`
+  (stdio JSON-RPC 2.0; запасной HTTP-режим `--http [addr]`): инструменты `open_pack`,
+  `get_pack_overview`, `list_mods`, `get_mod`, `list_overlap_candidates`,
+  `set_overlap_verdict`, `clear_overlap_verdict`, `suggest_overlap_pair`,
+  `remove_suggested_pair`, `search_items`, `get_item_recipes`. Вердикты и `suggestedPairs`
+  сохраняются в `fixpack-overlaps-review.json` атомарно (существующий файл или
+  `config/fixpack/`; для папки `mods` — рядом с ней); проверяются существование
+  кандидата/модов, запрет `different` в `suggestedPairs`, непустое обоснование. При
+  открытии/обновлении файл подхватывается автоматически, неизвестные кандидаты/пары дают
+  предупреждения, `different` скрывается фильтром «Показать отклонённые ИИ». Формат —
+  `docs/OVERLAP_REVIEW_FORMAT.md`, запуск/инструменты — `docs/MCP.md`.
+- UI: выбор папки, обзор сборки, граф модов (слоями, фильтр «без связей»), список модов
+  с поиском/фильтром статуса, предметы, повторы (фильтры уверенности/категории, ручные
+  решения, подсказка про MCP), список проблем, карточка мода с зависимостями, кнопка
+  «Обновить» в шапке (перечитывает сборку и вердикты после работы агента), экспорт отчёта
+  в `.md`/`.json`.
+
+## Известные ограничения
+
+- Кэш по SHA-1 есть для разобранного `fixpack-index.json` (`cacheVersion` +
+  `schemaVersion`, ошибки кэша игнорируются, лимит файла 128 МиБ, `<app-cache>/fixpack/index/`)
+  и для метаданных jar с вложенными модами (`<app-cache>/fixpack/jars/<sha1>-<loader>.json`,
+  `cacheVersion: 1`, ключ включает предпочитаемый загрузчик; нечитаемые/неопознанные jar
+  не кэшируются, ошибки кэша игнорируются). Кэша самих скачанных jar по sha1 нет.
+- Export-мод — исходники без CI-сборки и Gradle wrapper в репозитории; проверен на уровне
+  контракта формата (`docs/INDEX_FORMAT.md`), сборка Gradle требует сети и JDK 17/21.
+- Версия загрузчика/игры берётся только из `mmc-pack.json`; для обычной папки с модами
+  загрузчик считается неизвестным, проверки лоадера/MC не выполняются.
+- Forge (`net.minecraftforge`) в `mmc-pack.json` пока не маппится в NeoForge.
+- `conflicts` в Fabric трактуется как несовместимость по диапазону версий.
+- Собственные зависимости вложенных (Jar-in-Jar / JarJar) модов не проверяются;
+  вложенность глубже 5 уровней и jar-ы больше 128 МБ пропускаются.
+- Поле `side` зависимостей не учитывается: проверяются и клиентские, и серверные.
+- Нет поддержки Quilt и мультизагрузочных jar-ов (при наличии обоих метаданных
+  выбирается один по загрузчику сборки).
+- ИИ-проверка — через MCP-сервер (`fixpack-mcp`), вердикты ИИ не кэшируются в app-cache:
+  они хранятся в `fixpack-overlaps-review.json` рядом со сборкой и перечитываются при
+  открытии/обновлении. Ручные решения пользователя («это не конфликт» и др.) сохраняются в
+  `config/fixpack/fixpack-overlaps-manual.json` (или рядом с существующим файлом),
+  перекрывают ИИ и видны в UI/отчёте; для `suggestedPairs` ручные решения пока не
+  поддерживаются. Битые записи в файлах дают предупреждения/ошибку записи, существующий
+  повреждённый файл не перезаписывается. MCP-сервер не запускается приложением
+  автоматически; HTTP-режим только локальный, без TLS/авторизации.
+- Сигнатуры jar покрывают только имена записей central directory (пакеты, namespaces,
+  имена рецептов, mixin-конфиги) без распаковки содержимого и lang-ключей; сигнал jar-
+  пересечений всегда `medium`, многосигнального скоринга и уровня `low` пока нет.
+  Правила категорий покрывают только каталог `CATEGORIES` и ключевые слова.
+
+## Дорожная карта
+
+Подробный план — `docs/PLAN.md`. Порядок этапов:
+
+1. **Индекс предметов + повторы функционала** — базовый срез готов (export-мод, кэш по
+   sha1, вкладки, Jaccard, сигнатуры jar, MCP-сервер вердиктов ИИ, ручные решения);
+   далее многосигнальный скоринг/уровень `low`, доработка фильтров.
+2. **M4:** импорт `.mrpack` (Modrinth) и CurseForge zip — API-клиент, keyring, кэш jar.
+3. **Квесты FTB Quests (1.20.x/1.21.x):** домен, SNBT-адаптер, импорт/редактор, валидация по индексу.
+4. **Оптимизация под FPS:** статические правила по модам/конфигам, затем Spark/логи.
+5. **Конфликты v2** и **ИИ-ассистент** (tool-calling к графу и индексу).

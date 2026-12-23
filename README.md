@@ -1,0 +1,212 @@
+# FixPack
+
+FixPack — приложение для анализа сборок Minecraft (NeoForge, Fabric): строит граф модов и
+зависимостей, находит несовместимости и пропущенные зависимости, читает индекс предметов и
+рецептов из export-мода, ищет дубли и повторы функционала и готовит отчёт. Работает локально,
+без запуска игры, сетевых вызовов и API-ключей.
+
+Текущий этап — **MVP 1**: импорт сборки, граф модов, статический отчёт проблем, индекс
+предметов/рецептов, эвристики повторов функционала и опциональная проверка вердиктов
+внешним ИИ-агентом через MCP-сервер `fixpack-mcp`.
+
+## Возможности
+
+- **Импорт сборки.** Инстанс Prism/MultiMC (`mmc-pack.json` + `minecraft/mods`), папка с
+  `mods/` или папка с jar-файлами. Архивы `.mrpack` и CurseForge zip распознаются и
+  отклоняются с понятным сообщением «следующий этап».
+- **Метаданные модов.** `fabric.mod.json` (`depends`, `recommends`, `suggests`, `breaks`,
+  `conflicts`, `provides`) и NeoForge `mods.toml` (`[[mods]]`, `[[dependencies.<id>]]`,
+  подстановка `${file.jarVersion}` из `MANIFEST.MF`). Поддерживается Fabric Jar-in-Jar и
+  NeoForge JarJar до 5 уровней вложенности.
+- **Статический анализ.** Пропущенные зависимости, несовпадение версий (Maven-диапазоны
+  NeoForge и Fabric-предикаты), заявленные несовместимости, дубли `modId`, несовпадение
+  загрузчика, неопознанные и нечитаемые jar. Версии игры/загрузчика берутся из
+  `mmc-pack.json`, если он есть.
+- **Граф модов.** Слои по глубине зависимостей, фильтр «Показывать моды без связей»,
+  карточка мода с зависимостями; вложенные провайдеры показываются в зависимости, но не
+  отдельными узлами.
+- **Индекс предметов и рецептов.** Export-мод (`tools/fixpack-export/`) командой
+  `/fixpack export` пишет `fixpack-index.json`. Приложение находит его в инстансе или
+  берёт выбранный пользователем файл, кэширует разобранный индекс по SHA-1 содержимого и
+  показывает вкладку «Предметы» с поиском по названию/ID/тегу, фильтрами по моду и тегу,
+  выдачей по 500 строк с кнопкой «Показать ещё», тегами и рецептами «как получить» / «где
+  используется».
+- **Повторы функционала.**
+  - дубли предметов по нормализованному имени и дубли рецептов по типу, выходам и
+    ингредиентам — только между разными модами;
+  - правила по каталогу категорий (`CATEGORIES`: `known_ids` и ключевые слова в
+    `modId`/имени; описания не читаются; аддоны и библиотеки пропускаются);
+  - сигнатуры jar: пакеты классов, пространства ресурсов, имена рецептов и mixin-конфиги
+    из central directory (без распаковки) — пары `jar:<a>:<b>` с уверенностью `medium`;
+  - пересечения по данным индекса: IDF-взвешенный Jaccard по тегам, токенам предметов и
+    шаблонам рецептов (порог 0.30, до 50 пар, `medium`).
+- **ИИ-проверка повторов (1C).** Без сети и ключей: внешний ИИ-агент подключается к
+  MCP-серверу `fixpack-mcp` (stdio; запасной HTTP-режим) и через инструменты читает
+  сборку, кандидатов правил/jar/Jaccard и индекс, сохраняет вердикты и `suggestedPairs` в
+  `fixpack-overlaps-review.json`. Ручные решения пользователя сохраняются отдельно и
+  перекрывают ИИ; кнопка «Обновить» перечитывает сборку и вердикты. Форматы —
+  `docs/OVERLAP_REVIEW_FORMAT.md`, запуск и инструменты — `docs/MCP.md`.
+- **UI и отчёт.** Вкладки «Граф», «Моды», «Предметы», «Повторы», «Проблемы»; экспорт
+  отчёта в `.md` или `.json`.
+
+## Стек
+
+- **Ядро:** Rust (`crates/fixpack-core`), не зависит от Tauri и UI.
+- **MCP-сервер:** Rust (`crates/fixpack-mcp`), stdio + запасной HTTP-транспорт; зависит
+  только от `fixpack-core` и `serde_json`.
+- **Оболочка:** Tauri 2 (`src-tauri`), IPC-команды и плагин диалогов.
+- **UI:** React 19, TypeScript, Vite, граф на `@xyflow/react`.
+- **Пакетный менеджер:** pnpm.
+
+## Структура
+
+```
+README.md                    # обзор, быстрый старт, ограничения
+AGENTS.md                    # соглашения и границы слоёв для разработки
+crates/fixpack-core/
+  src/domain/                # чистые сущности и правила без I/O
+    version.rs               # VersionRange: Maven-диапазоны и Fabric-предикаты
+    metadata.rs              # LoaderKind, DependencyKind, Dependency, JarFingerprint
+    pack.rs                  # PackInfo, PackMod, LoadedPack, PackFormat
+    issue.rs                 # Issue, IssueKind, Severity
+    analysis.rs              # analyze/analyze_with_items -> PackAnalysis
+    items.rs                 # дубли, CATEGORIES, jar-пересечения, Jaccard, IndexSimilarity
+    overlap_review.rs        # вердикты ИИ: ReviewVerdict, OverlapReview, apply_review
+  src/adapters/              # чтение файлов и внешних форматов
+    pack.rs                  # детект формата, mmc-pack.json, список jar
+    jar.rs                   # чтение jar, Jar-in-Jar/JarJar, JarFingerprint, кэш метаданных
+    fabric.rs                # парсер fabric.mod.json
+    neoforge.rs              # парсер META-INF/(neoforge.)mods.toml
+    index.rs                 # поиск/чтение fixpack-index.json, кэш по SHA-1
+    review.rs                # чтение/запись fixpack-overlaps-review/manual.json
+    sha1.rs                  # собственный потоковый SHA-1 для ключей кэша
+  src/application.rs         # сценарии load_and_analyze*, save_ai_*, save_overlap_decision*
+  src/lib.rs                 # публичные реэкспорты fixpack-core
+  tests/                     # интеграционные тесты на временных фикстурах
+crates/fixpack-mcp/
+  src/lib.rs                 # JSON-RPC MCP-диспетчер, инструменты, HTTP-транспорт
+  src/main.rs                # CLI: stdio/--http, --pack, --index, --cache-dir
+  tests/mcp.rs               # тесты протокола, инструментов, HTTP и stdio-бинарника
+src-tauri/                   # Tauri-команды, capabilities, конфиг, app-cache
+  src/lib.rs                 # analyze_pack, save_report, save_overlap_decision
+src/                         # React-фронтенд
+  lib/types.ts               # типы ответа ядра (синхронны с serde camelCase)
+  lib/ipc.ts                 # все invoke и диалоги — только здесь
+  lib/layout.ts              # раскладка графа по слоям
+  lib/format.ts              # русские подписи и склонения
+  lib/report.ts              # Markdown/JSON отчёт
+  components/                # Welcome, PackHeader, ModGraph, ModNodeView, ModsTab,
+                             # ModDetails, ItemsTab, OverlapsTab, IssuesTab
+  App.tsx, styles.css
+tools/fixpack-export/        # NeoForge-мод /fixpack export (1.20.1 и 1.21.1) + README
+docs/
+  ARCHITECTURE.md            # слои, поток данных, точки расширения
+  PLAN.md                    # план этапов и статус MVP 1
+  INDEX_FORMAT.md            # формат fixpack-index.json
+  OVERLAP_REVIEW_FORMAT.md   # формат хранения вердиктов ИИ и ручных решений
+  MCP.md                     # запуск и инструменты fixpack-mcp
+```
+
+Подробное описание слоёв и потока данных — `docs/ARCHITECTURE.md`.
+
+## Быстрый старт
+
+Нужны Rust, Node.js с pnpm, системные зависимости Tauri 2 и глобально установленный CLI
+`cargo tauri`. Для export-мода дополнительно нужны JDK/Gradle (см. ниже).
+
+```bash
+pnpm install              # зависимости фронтенда
+pnpm tauri dev            # запуск приложения (Vite + Tauri)
+pnpm build                # tsc --noEmit + vite build
+cargo test -p fixpack-core
+cargo build -p fixpack-mcp
+cargo test -p fixpack-mcp
+cargo check -p fixpack    # проверка Tauri-оболочки
+cargo check -p fixpack-mcp
+cargo fmt --all -- --check
+```
+
+`pnpm dev` поднимает только Vite — без Tauri IPC анализ сборки работать не будет.
+Сборка бандла: `cargo tauri build`.
+
+## Export-мод и индекс предметов
+
+Исходники мода лежат в `tools/fixpack-export/`: два независимых Gradle-проекта для
+NeoForge 1.20.1 (JDK 17) и NeoForge 1.21.1 (JDK 21). Нужны JDK и Gradle 8.x:
+
+```bash
+cd tools/fixpack-export/neoforge-1.21.1
+gradle build
+# jar: build/libs/fixpack_export-0.1.0.jar
+```
+
+Скопируйте jar в папку `mods` сборки, запустите игру и выполните команду `/fixpack export`
+(нужны права оператора — в одиночной игре это включённые читы). Файл появится:
+
+- клиентский инстанс: `<game dir>/fixpack-index.json`;
+- выделенный сервер: `<game dir>/config/fixpack/fixpack-index.json`.
+
+После этого откройте сборку в FixPack — вкладка «Предметы» подхватит файл (или укажите его
+кнопкой выбора файла). Индекс — снимок на момент команды; после изменения сборки пересоздайте
+его. Формат и ограничения — `docs/INDEX_FORMAT.md`, сборка мода — `tools/fixpack-export/README.md`.
+
+## Отчёт и ИИ-проверка
+
+- **Отчёт.** Кнопка «Экспорт отчёта» в шапке сборки открывает сохранение `.md` или `.json`
+  (формат определяется расширением). JSON-отчёт не включает полные списки `items`/`recipes`,
+  чтобы не раздувать файл; сводка, проблемы, моды, повторы и вердикты остаются.
+- **ИИ-проверка через MCP.** Соберите `fixpack-mcp` и подключите его к ИИ-агенту
+  (stdio-команда `target/debug/fixpack-mcp --pack <path>` или `--pack` + инструмент
+  `open_pack`; для HTTP — `--http 127.0.0.1:7147`). Агент вызывает инструменты
+  `list_overlap_candidates`, `set_overlap_verdict`, `suggest_overlap_pair`, поиск по
+  индексу и др.; вердикты и предложенные пары сохраняются в
+  `fixpack-overlaps-review.json` рядом со сборкой. После работы агента нажмите
+  «Обновить» в шапке FixPack: отклонённые (`different`) скрываются фильтром «Показать
+  отклонённые ИИ», предложенные пары показываются отдельным блоком. Ручные решения
+  пользователя на карточках сохраняются в `fixpack-overlaps-manual.json` и имеют
+  приоритет. Формат — `docs/OVERLAP_REVIEW_FORMAT.md`, инструменты и протокол —
+  `docs/MCP.md`.
+
+## Ограничения MVP 1
+
+- Нет импорта `.mrpack`/CurseForge zip, квестов FTB Quests, анализа FPS/Spark и встроенного
+  ИИ-ассистента — это следующие этапы (`docs/PLAN.md`).
+- Кэш по SHA-1 есть для разобранного `fixpack-index.json` (`<app-cache>/fixpack/index/`,
+  лимит 128 МиБ) и метаданных jar вместе с вложенными модами (`<app-cache>/fixpack/jars/`,
+  ключ — SHA-1 файла + предпочитаемый загрузчик, `cacheVersion: 1`). Ошибки кэша и битые
+  файлы кэша игнорируются, нечитаемые/неопознанные jar не кэшируются; кэша самих скачанных
+  jar по sha1 нет.
+- Export-мод — исходники NeoForge 1.20.1/1.21.1 без Gradle wrapper и CI; сборка требует сети
+  и JDK. Динамические рецепты, предметы, созданные в рантайме, и NBT-варианты в индекс не
+  попадают.
+- Версия Minecraft/загрузчика берётся только из `mmc-pack.json`; для обычной папки с модами
+  загрузчик считается неизвестным. Forge (`net.minecraftforge`) пока не маппится в NeoForge,
+  Quilt и мультизагрузочные jar не поддерживаются.
+- Зависимости вложенных Jar-in-Jar/JarJar модов не проверяются; вложенность глубже 5 уровней
+  и jar больше 128 МБ пропускаются; поле `side` зависимостей не учитывается.
+- Эвристики повторов (`CATEGORIES`, jar-сигнатуры, Jaccard) дают `medium`, а curated-правила
+  при совпадении по известным ID — `high`; сигнатуры jar читают только имена записей central
+  directory (без lang-ключей), Jaccard-эвристика и jar-пересечения всегда `medium` и не
+  являются `Issue`.
+- Вердикты ИИ не кэшируются в app-cache: MCP-сервер сохраняет их в
+  `fixpack-overlaps-review.json` рядом со сборкой (или в `config/fixpack/`), приложение
+  перечитывает файл при открытии/обновлении. Ручные решения пользователя («одно и то же»,
+  «не одно и то же», «совместимое дополнение», сброс) сохраняются в
+  `config/fixpack/fixpack-overlaps-manual.json` с приоритетом над ИИ; в интерфейсе и отчёте
+  они помечаются «Вы: …». Битые/некорректные записи в файле проверки пропускаются с
+  предупреждением (лимит 16 МиБ, `schemaVersion <= 1`); существующий файл с битыми
+  записями не перезаписывается инструментами. Ручные решения для `suggestedPairs` пока не
+  поддерживаются.
+- MCP-сервер не запускается приложением автоматически: его запускает MCP-клиент
+  пользователя (`fixpack-mcp --pack <path>` или stdio + `open_pack`). HTTP-режим — только
+  локальный (`127.0.0.1`), без TLS и авторизации.
+
+## Документация
+
+- `docs/ARCHITECTURE.md` — слои, поток данных, кэш, ошибки, добавление правил и адаптеров.
+- `docs/PLAN.md` — план этапов, открытые вопросы и статус MVP 1.
+- `docs/INDEX_FORMAT.md` — формат `fixpack-index.json`.
+- `docs/OVERLAP_REVIEW_FORMAT.md` — формат `fixpack-overlaps-review.json` и
+  `fixpack-overlaps-manual.json`.
+- `docs/MCP.md` — MCP-сервер `fixpack-mcp`, инструменты, протокол и HTTP-режим.
+- `AGENTS.md` — соглашения по коду и границам слоёв.

@@ -1,0 +1,281 @@
+//! Pack format detection and mod loading: Prism/MultiMC instance
+//! (`mmc-pack.json` + `minecraft/mods`), a `mods/` directory, or a directory of
+//! jars. Archives are recognized only to return an "unsupported" error.
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+use super::jar::{self, JarError};
+use crate::domain::metadata::LoaderKind;
+use crate::domain::pack::{
+    BundledMod, FailedFileKind, FailedModFile, LoadedPack, PackFormat, PackInfo, PackMod,
+};
+
+#[derive(Debug, Error)]
+pub enum PackLoadError {
+    #[error("Путь не найден: {0}")]
+    NotFound(String),
+    #[error("Формат не поддерживается: {0}")]
+    Unsupported(String),
+    #[error("Ошибка чтения: {0}")]
+    Io(String),
+}
+
+struct ResolvedPack {
+    info: PackInfo,
+    mods_dir: PathBuf,
+}
+
+/// Loads pack info and all mods. Unreadable or unidentified jars are collected
+/// into `failed` instead of aborting the import.
+pub fn load_pack(path: &Path, cache_dir: Option<&Path>) -> Result<LoadedPack, PackLoadError> {
+    if !path.exists() {
+        return Err(PackLoadError::NotFound(path.display().to_string()));
+    }
+    if path.is_file() {
+        return Err(detect_archive(path));
+    }
+
+    let resolved = detect_directory(path)?;
+    let mut failed = Vec::new();
+    let (mods, bundled) = load_mods(
+        &resolved.mods_dir,
+        resolved.info.loader,
+        cache_dir,
+        &mut failed,
+    )?;
+    Ok(LoadedPack {
+        info: resolved.info,
+        mods,
+        bundled,
+        failed,
+    })
+}
+
+fn detect_directory(path: &Path) -> Result<ResolvedPack, PackLoadError> {
+    let source_path = path.display().to_string();
+    let name = directory_name(path);
+
+    let mmc_pack = path.join("mmc-pack.json");
+    if mmc_pack.is_file() {
+        let components = read_instance_components(&mmc_pack)?;
+        let mods_dir = path.join("minecraft").join("mods");
+        if !mods_dir.is_dir() {
+            return Err(PackLoadError::Unsupported(
+                "в инстансе нет папки minecraft/mods".to_string(),
+            ));
+        }
+        return Ok(ResolvedPack {
+            info: PackInfo {
+                name,
+                format: PackFormat::Instance,
+                loader: components.loader,
+                loader_version: components.loader_version,
+                minecraft_version: components.minecraft_version,
+                source_path,
+            },
+            mods_dir,
+        });
+    }
+
+    let nested_mods = path.join("mods");
+    if nested_mods.is_dir() {
+        return Ok(mods_directory_pack(name, source_path, nested_mods));
+    }
+    if contains_jar(path) {
+        return Ok(mods_directory_pack(name, source_path, path.to_path_buf()));
+    }
+
+    Err(PackLoadError::Unsupported(format!(
+        "папка «{name}» не похожа на инстанс Prism/MultiMC или папку с модами: нет mmc-pack.json, папки mods или jar-файлов"
+    )))
+}
+
+fn mods_directory_pack(name: String, source_path: String, mods_dir: PathBuf) -> ResolvedPack {
+    ResolvedPack {
+        info: PackInfo {
+            name,
+            format: PackFormat::ModsDirectory,
+            loader: LoaderKind::Unknown,
+            loader_version: None,
+            minecraft_version: None,
+            source_path,
+        },
+        mods_dir,
+    }
+}
+
+/// Detects `.mrpack` (Modrinth) and CurseForge zips by their manifest entry so
+/// the user gets a clear "next stage" message.
+fn detect_archive(path: &Path) -> PackLoadError {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(extension.as_str(), "mrpack" | "zip" | "jar") {
+        if let Ok(file) = File::open(path) {
+            if let Ok(mut archive) = zip::ZipArchive::new(file) {
+                if archive.by_name("modrinth.index.json").is_ok() {
+                    return PackLoadError::Unsupported(format!(
+                        "«{file_name}» — архив Modrinth (.mrpack). Импорт сетевых форматов запланирован на следующий этап"
+                    ));
+                }
+                if archive.by_name("manifest.json").is_ok() {
+                    return PackLoadError::Unsupported(format!(
+                        "«{file_name}» — архив CurseForge. Импорт сетевых форматов запланирован на следующий этап"
+                    ));
+                }
+            }
+        }
+    }
+    PackLoadError::Unsupported(format!(
+        "файл «{file_name}» не является поддерживаемой сборкой"
+    ))
+}
+
+/// Reads loader and Minecraft versions from `mmc-pack.json`. Forge
+/// (`net.minecraftforge`) is not mapped yet and stays `Unknown`.
+fn read_instance_components(path: &Path) -> Result<InstanceComponents, PackLoadError> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| PackLoadError::Io(format!("{}: {e}", path.display())))?;
+    let value: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| PackLoadError::Io(format!("mmc-pack.json: {e}")))?;
+    let components = value
+        .get("components")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| PackLoadError::Io("mmc-pack.json: нет списка components".to_string()))?;
+
+    let mut result = InstanceComponents {
+        loader: LoaderKind::Unknown,
+        loader_version: None,
+        minecraft_version: None,
+    };
+    for component in components {
+        let uid = component
+            .get("uid")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let version = component
+            .get("version")
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
+        match uid {
+            "net.minecraft" => result.minecraft_version = version,
+            "net.neoforged" => {
+                result.loader = LoaderKind::NeoForge;
+                result.loader_version = version;
+            }
+            "net.fabricmc.fabric-loader" => {
+                result.loader = LoaderKind::Fabric;
+                result.loader_version = version;
+            }
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+struct InstanceComponents {
+    loader: LoaderKind,
+    loader_version: Option<String>,
+    minecraft_version: Option<String>,
+}
+
+/// Reads jars in sorted file-name order so node keys and issues are stable
+/// between runs. Wrapper jars without their own metadata (`*-all.jar`, etc.)
+/// promote their nested mods to top-level mods.
+fn load_mods(
+    mods_dir: &Path,
+    loader: LoaderKind,
+    cache_dir: Option<&Path>,
+    failed: &mut Vec<FailedModFile>,
+) -> Result<(Vec<PackMod>, Vec<BundledMod>), PackLoadError> {
+    let entries = fs::read_dir(mods_dir)
+        .map_err(|e| PackLoadError::Io(format!("{}: {e}", mods_dir.display())))?;
+    let mut jars = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| PackLoadError::Io(format!("{}: {e}", mods_dir.display())))?;
+        let path = entry.path();
+        if path.is_file() && has_jar_extension(&path) {
+            jars.push(path);
+        }
+    }
+    jars.sort();
+
+    let preferred_loader = (loader != LoaderKind::Unknown).then_some(loader);
+    let mut mods = Vec::new();
+    let mut bundled = Vec::new();
+    for jar_path in jars {
+        let file_name = jar_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| jar_path.display().to_string());
+        match jar::read_jar(&jar_path, preferred_loader, cache_dir) {
+            Ok(contents) if contents.top.is_empty() => {
+                // Wrapper jars (e.g. `*-all.jar`, `*-standalone.jar`) carry no metadata
+                // of their own: expose the mods they bundle as regular top-level mods.
+                for nested in contents.nested {
+                    mods.push(PackMod {
+                        file_name: file_name.clone(),
+                        descriptor: nested.descriptor,
+                    });
+                }
+            }
+            Ok(contents) => {
+                for descriptor in contents.top {
+                    mods.push(PackMod {
+                        file_name: file_name.clone(),
+                        descriptor,
+                    });
+                }
+                for nested in contents.nested {
+                    bundled.push(BundledMod {
+                        file_name: file_name.clone(),
+                        path: nested.path,
+                        descriptor: nested.descriptor,
+                    });
+                }
+            }
+            Err(JarError::Unidentified(reason)) => failed.push(FailedModFile {
+                file_name,
+                kind: FailedFileKind::Unidentified,
+                reason,
+            }),
+            Err(JarError::Unreadable(reason)) => failed.push(FailedModFile {
+                file_name,
+                kind: FailedFileKind::Unreadable,
+                reason,
+            }),
+        }
+    }
+    Ok((mods, bundled))
+}
+
+fn contains_jar(path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    entries
+        .filter_map(Result::ok)
+        .any(|entry| entry.path().is_file() && has_jar_extension(&entry.path()))
+}
+
+fn has_jar_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+}
+
+fn directory_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}

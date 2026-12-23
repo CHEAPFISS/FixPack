@@ -1,0 +1,189 @@
+import {
+  formatLabels,
+  issueKindLabels,
+  loaderLabels,
+  overlapConfidenceLabels,
+} from "./format";
+import type { PackAnalysis } from "./types";
+
+export interface Report {
+  markdown: string;
+  json: string;
+}
+
+/**
+ * Builds the downloadable report from the current analysis. Large lists are
+ * capped in Markdown, and JSON omits full `items`/`recipes` arrays (they can
+ * be megabytes); the summary and heuristic sections stay complete.
+ */
+export function buildReport(analysis: PackAnalysis): Report {
+  const { pack, mods, issues, summary, items } = analysis;
+  const MAX_REPORT_GROUPS = 50;
+  const lines: string[] = [];
+  lines.push(`# Отчёт FixPack: ${pack.name}`);
+  lines.push("");
+  lines.push(`- Формат: ${formatLabels[pack.format]}`);
+  lines.push(`- Загрузчик: ${loaderLabels[pack.loader]}${pack.loaderVersion ? ` ${pack.loaderVersion}` : ""}`);
+  lines.push(`- Minecraft: ${pack.minecraftVersion ?? "неизвестно"}`);
+  lines.push(`- Модов: ${summary.modsCount}, связей: ${summary.edgesCount}`);
+  lines.push(`- Ошибок: ${summary.errorsCount}, предупреждений: ${summary.warningsCount}`);
+  lines.push("");
+
+  lines.push("## Проблемы");
+  lines.push("");
+  if (issues.length === 0) {
+    lines.push("Проблем не найдено.");
+  } else {
+    for (const issue of issues) {
+      const severity = issue.severity === "error" ? "ОШИБКА" : "ПРЕДУПРЕЖДЕНИЕ";
+      lines.push(`- **${severity}** [${issueKindLabels[issue.kind]}] ${issue.message}`);
+    }
+  }
+  lines.push("");
+
+  lines.push("## Моды");
+  lines.push("");
+  const sorted = [...mods].sort((a, b) => a.name.localeCompare(b.name, "ru"));
+  for (const mod of sorted) {
+    lines.push(`- ${mod.name} ${mod.version} (\`${mod.modId}\`, ${mod.fileName})`);
+  }
+  lines.push("");
+
+  lines.push("## Повторы функционала");
+  lines.push("");
+  if (items.functionalOverlaps.length === 0) {
+    lines.push("Явных пересечений функционала не найдено.");
+  } else {
+    for (const overlap of items.functionalOverlaps) {
+      const confidence = overlapConfidenceLabels[overlap.confidence] ?? overlap.confidence;
+      const modNames = overlap.mods.map((mod) => `${mod.name} (\`${mod.modId}\`)`).join(", ");
+      const ai = overlap.ai
+        ? ` [${verdictLabel(overlap.ai.verdict, overlap.ai.source)}${overlap.ai.reason ? `: ${overlap.ai.reason}` : ""}]`
+        : "";
+      lines.push(`- **${overlap.label}** [${confidence}]: ${modNames} — ${overlap.reason}${ai}`);
+    }
+  }
+  lines.push("");
+
+  lines.push("## Пересечения по данным индекса");
+  lines.push("");
+  if (!items.available) {
+    lines.push("Индекс предметов не загружен.");
+  } else if (items.indexSimilarities.length === 0) {
+    lines.push("Пересечений по данным индекса не найдено.");
+  } else {
+    for (const similarity of items.indexSimilarities.slice(0, MAX_REPORT_GROUPS)) {
+      const confidence = overlapConfidenceLabels[similarity.confidence] ?? similarity.confidence;
+      const modNames = similarity.mods
+        .map((mod) => `${mod.name} (\`${mod.modId}\`)`)
+        .join(", ");
+      const score = Math.round(similarity.score * 100);
+      const ai = similarity.ai
+        ? ` [${verdictLabel(similarity.ai.verdict, similarity.ai.source)}${similarity.ai.reason ? `: ${similarity.ai.reason}` : ""}]`
+        : "";
+      lines.push(
+        `- [${confidence}, ${score}%] ${modNames} — ${similarity.reason}${ai}`,
+      );
+    }
+    if (items.indexSimilarities.length > MAX_REPORT_GROUPS) {
+      lines.push(
+        `- …и ещё ${items.indexSimilarities.length - MAX_REPORT_GROUPS} пар.`,
+      );
+    }
+  }
+  lines.push("");
+
+  lines.push("## Предложенные ИИ повторы");
+  lines.push("");
+  if (items.suggestedOverlaps.length === 0) {
+    lines.push("Предложений ИИ нет.");
+  } else {
+    for (const suggested of items.suggestedOverlaps.slice(0, MAX_REPORT_GROUPS)) {
+      const modNames = suggested.mods
+        .map((mod) => `${mod.name} (\`${mod.modId}\`)`)
+        .join(", ");
+      lines.push(
+        `- [${verdictLabel(suggested.verdict, "ai")}] ${modNames} — ${suggested.reason || "без обоснования"}`,
+      );
+    }
+    if (items.suggestedOverlaps.length > MAX_REPORT_GROUPS) {
+      lines.push(
+        `- …и ещё ${items.suggestedOverlaps.length - MAX_REPORT_GROUPS} предложений.`,
+      );
+    }
+  }
+  lines.push("");
+
+  lines.push("## Индекс предметов");
+  lines.push("");
+  if (!items.available) {
+    lines.push(
+      items.error
+        ? `Индекс не загружен: ${items.error}`
+        : "Индекс предметов не найден. Установите export-мод FixPack и выполните `/fixpack export`.",
+    );
+  } else {
+    lines.push(
+      `- Предметов: ${items.itemsCount}, рецептов: ${items.recipesCount}, модов: ${items.modsCount}`,
+    );
+    if (items.sourcePath) {
+      lines.push(`- Файл: \`${items.sourcePath}\``);
+    }
+    if (items.generatedAt) {
+      lines.push(`- Сгенерирован: ${items.generatedAt}`);
+    }
+    if (items.versionWarning) {
+      lines.push(`- **Внимание:** ${items.versionWarning}`);
+    }
+    lines.push(`- Дубли предметов по названию: ${items.duplicateItems.length}`);
+    lines.push(`- Дубли рецептов: ${items.duplicateRecipes.length}`);
+    for (const group of items.duplicateItems.slice(0, MAX_REPORT_GROUPS)) {
+      const refs = group.items.map((item) => `\`${item.id}\` (${item.modId})`).join(", ");
+      lines.push(`  - «${group.name}»: ${refs}`);
+    }
+    if (items.duplicateItems.length > MAX_REPORT_GROUPS) {
+      lines.push(`  - …и ещё ${items.duplicateItems.length - MAX_REPORT_GROUPS} групп.`);
+    }
+    for (const group of items.duplicateRecipes.slice(0, MAX_REPORT_GROUPS)) {
+      const outputs = group.outputs.map((stack) => `\`${stack.item}\` ×${stack.count}`).join(", ");
+      const mods = group.modIds.map((modId) => `\`${modId}\``).join(", ");
+      lines.push(
+        `  - ${outputs} [${mods}]: ${group.recipeIds.map((id) => `\`${id}\``).join(", ")} (ингредиенты: ${group.ingredients.join(", ")})`,
+      );
+    }
+    if (items.duplicateRecipes.length > MAX_REPORT_GROUPS) {
+      lines.push(`  - …и ещё ${items.duplicateRecipes.length - MAX_REPORT_GROUPS} групп.`);
+    }
+  }
+  lines.push("");
+
+  // Full item/recipe lists can be megabytes; keep only summary data in reports.
+  const reportJson = {
+    ...analysis,
+    items: {
+      ...items,
+      items: [],
+      recipes: [],
+    },
+  };
+
+  return {
+    markdown: lines.join("\n"),
+    json: JSON.stringify(reportJson, null, 2),
+  };
+}
+
+function verdictLabel(
+  verdict: "same_function" | "different" | "compatible_addition",
+  source: "ai" | "user",
+): string {
+  const prefix = source === "user" ? "Вы" : "ИИ";
+  switch (verdict) {
+    case "same_function":
+      return `${prefix}: одно и то же`;
+    case "different":
+      return `${prefix}: не одно и то же`;
+    case "compatible_addition":
+      return `${prefix}: совместимое дополнение`;
+  }
+}

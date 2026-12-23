@@ -1,0 +1,678 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use zip::write::SimpleFileOptions;
+
+use fixpack_mcp::{serve_http, McpServer};
+
+fn jar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, content) in entries {
+        writer.start_file(*name, options).unwrap();
+        writer.write_all(content).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+fn write_mod(path: &Path, mod_id: &str, name: &str, description: &str) {
+    let toml = format!(
+        r#"
+[[mods]]
+modId = "{mod_id}"
+version = "1.0.0"
+displayName = "{name}"
+description = "{description}"
+"#
+    );
+    let bytes = jar_bytes(&[("META-INF/mods.toml", toml.as_bytes())]);
+    fs::write(path, bytes).unwrap();
+}
+
+fn make_fixture(path: &Path) {
+    fs::create_dir_all(path.join("minecraft/mods")).unwrap();
+    fs::write(
+        path.join("mmc-pack.json"),
+        r#"{"components":[{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1.268"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        path.join("fixpack-index.json"),
+        r#"{
+          "schemaVersion": 1,
+          "minecraftVersion": "1.21.1",
+          "loader": {"kind": "neoforge", "version": "21.1.268"},
+          "items": [
+            {"id": "alpha:copper_ingot", "name": "Copper Ingot", "modId": "alpha", "tags": ["c:ingots", "c:copper_ingots"]},
+            {"id": "alpha:copper_plate", "name": "Copper Plate", "modId": "alpha", "tags": ["c:plates", "c:copper_plates"]},
+            {"id": "beta:copper_ingot", "name": "Copper Ingot", "modId": "beta", "tags": ["c:ingots", "c:copper_ingots"]},
+            {"id": "beta:copper_plate", "name": "Copper Plate", "modId": "beta", "tags": ["c:plates", "c:copper_plates"]}
+          ],
+          "recipes": [
+            {"id": "alpha:plate", "type": "minecraft:crafting_shaped", "outputs": [{"item": "alpha:copper_plate"}], "ingredients": ["alpha:copper_ingot", "minecraft:hammer"]},
+            {"id": "beta:plate", "type": "minecraft:crafting_shaped", "outputs": [{"item": "beta:copper_plate"}], "ingredients": ["beta:copper_ingot", "minecraft:hammer"]}
+          ]
+        }"#,
+    )
+    .unwrap();
+    let mods_dir = path.join("minecraft/mods");
+    write_mod(
+        &mods_dir.join("createaddition.jar"),
+        "createaddition",
+        "Create Crafts & Additions",
+        "Adds electricity to Create",
+    );
+    write_mod(
+        &mods_dir.join("generatoraccelerator2.jar"),
+        "generatoraccelerator2",
+        "Generator Accelerator 2",
+        "Accelerates generators",
+    );
+    write_mod(
+        &mods_dir.join("alpha.jar"),
+        "alpha",
+        "Alpha Metals",
+        "Adds copper processing",
+    );
+    write_mod(
+        &mods_dir.join("beta.jar"),
+        "beta",
+        "Beta Metals",
+        "Adds copper processing too",
+    );
+}
+
+fn call_tool(server: &mut McpServer, id: i64, name: &str, arguments: Value) -> Value {
+    let response = server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }))
+        .expect("response");
+    assert!(
+        response.get("error").is_none(),
+        "unexpected RPC error: {response}"
+    );
+    response["result"].clone()
+}
+
+fn tool_json(result: &Value) -> Value {
+    assert_ne!(
+        result.get("isError").and_then(Value::as_bool),
+        Some(true),
+        "unexpected tool error: {result}"
+    );
+    let text = result["content"][0]["text"].as_str().expect("text content");
+    serde_json::from_str(text).expect("tool returned JSON")
+}
+
+fn tool_error(result: &Value) -> String {
+    assert_eq!(
+        result.get("isError").and_then(Value::as_bool),
+        Some(true),
+        "expected tool error: {result}"
+    );
+    result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn mcp_protocol_tools_and_storage_roundtrip() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("McpPack");
+    make_fixture(&instance);
+    let mut server = McpServer::new(None);
+
+    let initialize = server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .unwrap();
+    assert_eq!(initialize["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(initialize["result"]["serverInfo"]["name"], "fixpack-mcp");
+    assert!(initialize["result"]["capabilities"]["tools"].is_object());
+    assert!(initialize["result"]["instructions"]
+        .as_str()
+        .is_some_and(|text| text.contains("open_pack")));
+    assert!(server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .is_none());
+
+    let tools = server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }))
+        .unwrap();
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for expected in [
+        "open_pack",
+        "get_pack_overview",
+        "list_mods",
+        "get_mod",
+        "list_overlap_candidates",
+        "set_overlap_verdict",
+        "clear_overlap_verdict",
+        "suggest_overlap_pair",
+        "remove_suggested_pair",
+        "search_items",
+        "get_item_recipes",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}");
+    }
+
+    let overview = tool_json(&call_tool(
+        &mut server,
+        3,
+        "open_pack",
+        json!({ "path": instance.to_string_lossy() }),
+    ));
+    assert_eq!(overview["pack"]["name"], "McpPack");
+    assert_eq!(overview["summary"]["modsCount"], 4);
+    assert_eq!(overview["index"]["available"], true);
+    assert_eq!(overview["index"]["itemsCount"], 4);
+    assert_eq!(overview["duplicates"]["items"], 2);
+
+    let empty = temp.path().join("EmptyDir");
+    fs::create_dir_all(&empty).unwrap();
+    let failed_open = tool_error(&call_tool(
+        &mut server,
+        30,
+        "open_pack",
+        json!({ "path": empty.to_string_lossy() }),
+    ));
+    assert!(failed_open.contains("не похожа"));
+    let still_open = tool_json(&call_tool(&mut server, 31, "get_pack_overview", json!({})));
+    assert_eq!(still_open["pack"]["name"], "McpPack");
+
+    let invalid_request = server.handle_request(&json!([1, 2, 3])).unwrap();
+    assert_eq!(invalid_request["error"]["code"], -32600);
+    assert!(invalid_request["id"].is_null());
+    let notification_with_id = server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "notifications/initialized"
+        }))
+        .unwrap();
+    assert_eq!(notification_with_id["error"]["code"], -32601);
+    let null_arguments = server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 33,
+            "method": "tools/call",
+            "params": { "name": "get_pack_overview", "arguments": null }
+        }))
+        .unwrap();
+    assert!(null_arguments.get("error").is_none());
+    assert!(null_arguments["result"]["content"][0]["text"].is_string());
+
+    let mods = tool_json(&call_tool(
+        &mut server,
+        4,
+        "list_mods",
+        json!({ "query": "alpha" }),
+    ));
+    assert_eq!(mods["count"], 1);
+    assert_eq!(mods["mods"][0]["modId"], "alpha");
+
+    let alpha = tool_json(&call_tool(
+        &mut server,
+        5,
+        "get_mod",
+        json!({ "modId": "ALPHA" }),
+    ));
+    assert_eq!(alpha["mod"]["name"], "Alpha Metals");
+
+    let candidates = tool_json(&call_tool(
+        &mut server,
+        6,
+        "list_overlap_candidates",
+        json!({}),
+    ));
+    let functional = candidates["functionalOverlaps"].as_array().unwrap();
+    let energy = functional
+        .iter()
+        .find(|candidate| candidate["candidateId"] == "rule:energy")
+        .expect("energy candidate");
+    assert!(energy["verdict"].is_null());
+    assert_eq!(energy["rejectedByAi"], false);
+    let similarities = candidates["indexSimilarities"].as_array().unwrap();
+    let alpha_beta = similarities
+        .iter()
+        .find(|candidate| candidate["candidateId"] == "index:alpha:beta")
+        .expect("alpha beta similarity");
+    assert!(!alpha_beta["sharedTags"].as_array().unwrap().is_empty());
+
+    let search = tool_json(&call_tool(
+        &mut server,
+        7,
+        "search_items",
+        json!({ "query": "copper", "modId": "alpha", "tag": "c:ingots" }),
+    ));
+    assert_eq!(search["total"], 1);
+    assert_eq!(search["items"][0]["id"], "alpha:copper_ingot");
+
+    let recipes = tool_json(&call_tool(
+        &mut server,
+        8,
+        "get_item_recipes",
+        json!({ "itemId": "alpha:copper_plate" }),
+    ));
+    assert_eq!(recipes["asOutput"]["total"], 1);
+    assert_eq!(recipes["asOutput"]["recipes"][0]["id"], "alpha:plate");
+
+    let saved = tool_json(&call_tool(
+        &mut server,
+        9,
+        "set_overlap_verdict",
+        json!({
+            "candidateId": "rule:energy",
+            "verdict": "different",
+            "reason": "разные задачи",
+            "confidence": "high"
+        }),
+    ));
+    assert_eq!(saved["ok"], true);
+    assert_eq!(saved["effective"]["verdict"], "different");
+    assert_eq!(saved["effective"]["source"], "ai");
+    let stored = instance
+        .join("config/fixpack")
+        .join("fixpack-overlaps-review.json");
+    let content = fs::read_to_string(&stored).unwrap();
+    assert!(content.contains("\"candidateId\": \"rule:energy\""));
+
+    tool_json(&call_tool(
+        &mut server,
+        10,
+        "set_overlap_verdict",
+        json!({
+            "candidateId": "index:beta:alpha",
+            "verdict": "same_function",
+            "reason": "оба добавляют медь"
+        }),
+    ));
+
+    let changed = tool_json(&call_tool(
+        &mut server,
+        11,
+        "list_overlap_candidates",
+        json!({ "source": "rule" }),
+    ));
+    let energy = changed["functionalOverlaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["candidateId"] == "rule:energy")
+        .unwrap()
+        .clone();
+    assert_eq!(energy["verdict"]["verdict"], "different");
+    assert_eq!(energy["rejectedByAi"], true);
+    assert!(changed["indexSimilarities"].as_array().unwrap().is_empty());
+    let stored_content = fs::read_to_string(&stored).unwrap();
+    assert!(stored_content.contains("\"candidateId\": \"index:alpha:beta\""));
+    let index_only = tool_json(&call_tool(
+        &mut server,
+        13,
+        "list_overlap_candidates",
+        json!({ "source": "index", "modId": "alpha" }),
+    ));
+    let alpha_beta = index_only["indexSimilarities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["candidateId"] == "index:alpha:beta")
+        .expect("canonical index candidate id");
+    assert_eq!(alpha_beta["verdict"]["verdict"], "same_function");
+
+    let suggested = tool_json(&call_tool(
+        &mut server,
+        12,
+        "suggest_overlap_pair",
+        json!({
+            "mods": ["createaddition", "alpha"],
+            "verdict": "same_function",
+            "reason": "оба про металлы и механизмы"
+        }),
+    ));
+    assert_eq!(suggested["pair"]["mods"][0]["modId"], "alpha");
+    assert_eq!(suggested["pair"]["mods"][1]["modId"], "createaddition");
+
+    let existing_candidate = tool_json(&call_tool(&mut server, 14, "get_pack_overview", json!({})));
+    assert_eq!(existing_candidate["overlaps"]["suggested"], 1);
+
+    let error = tool_error(&call_tool(
+        &mut server,
+        15,
+        "suggest_overlap_pair",
+        json!({
+            "mods": ["alpha", "beta"],
+            "verdict": "same_function",
+            "reason": "пара уже есть среди кандидатов"
+        }),
+    ));
+    assert!(error.contains("уже есть среди кандидатов"));
+
+    let error = tool_error(&call_tool(
+        &mut server,
+        151,
+        "suggest_overlap_pair",
+        json!({
+            "mods": ["createaddition", "generatoraccelerator2"],
+            "verdict": "same_function",
+            "reason": "пара уже есть в правиле energy"
+        }),
+    ));
+    assert!(error.contains("rule:energy"));
+
+    let error = tool_error(&call_tool(
+        &mut server,
+        16,
+        "set_overlap_verdict",
+        json!({
+            "candidateId": "rule:missing",
+            "verdict": "different",
+            "reason": "нет такого"
+        }),
+    ));
+    assert!(error.contains("неизвестный кандидат"));
+
+    let cleared = tool_json(&call_tool(
+        &mut server,
+        17,
+        "clear_overlap_verdict",
+        json!({ "candidateId": "rule:energy" }),
+    ));
+    assert!(cleared["effective"].is_null());
+
+    let error = tool_error(&call_tool(
+        &mut server,
+        171,
+        "remove_suggested_pair",
+        json!({ "mods": ["alpha", "alpha"] }),
+    ));
+    assert!(error.contains("двух разных"));
+
+    let removed = tool_json(&call_tool(
+        &mut server,
+        18,
+        "remove_suggested_pair",
+        json!({ "mods": ["alpha", "createaddition"] }),
+    ));
+    assert_eq!(removed["remainingSuggestedPairs"], 0);
+
+    let error = tool_error(&call_tool(
+        &mut server,
+        19,
+        "remove_suggested_pair",
+        json!({ "mods": ["alpha", "createaddition"] }),
+    ));
+    assert!(error.contains("не найдена"));
+
+    let unknown_tool = server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": { "name": "missing_tool", "arguments": {} }
+        }))
+        .unwrap();
+    assert_eq!(unknown_tool["error"]["code"], -32602);
+
+    let unknown_method = server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "resources/list"
+        }))
+        .unwrap();
+    assert_eq!(unknown_method["error"]["code"], -32601);
+}
+
+#[test]
+fn manual_decisions_override_mcp_verdicts() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("ManualMcpPack");
+    make_fixture(&instance);
+    let manual_dir = instance.join("config/fixpack");
+    fs::create_dir_all(&manual_dir).unwrap();
+    fs::write(
+        manual_dir.join("fixpack-overlaps-manual.json"),
+        r#"{
+          "schemaVersion": 1,
+          "reviews": [
+            {"candidateId": "rule:energy", "verdict": "same_function", "reason": "решение пользователя"}
+          ]
+        }"#,
+    )
+    .unwrap();
+    let mut server = McpServer::new(None);
+    tool_json(&call_tool(
+        &mut server,
+        1,
+        "open_pack",
+        json!({ "path": instance.to_string_lossy() }),
+    ));
+    let saved = tool_json(&call_tool(
+        &mut server,
+        2,
+        "set_overlap_verdict",
+        json!({
+            "candidateId": "rule:energy",
+            "verdict": "different",
+            "reason": "ИИ считает иначе"
+        }),
+    ));
+    assert_eq!(saved["effective"]["verdict"], "same_function");
+    assert_eq!(saved["effective"]["source"], "user");
+    assert_eq!(saved["overriddenByUser"], true);
+}
+
+fn http_request(address: std::net::SocketAddr, request: &str) -> (String, String) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .expect("HTTP response separator");
+    let status = head.lines().next().unwrap_or_default().to_string();
+    (status, body.to_string())
+}
+
+fn post_mcp(address: std::net::SocketAddr, payload: &str) -> (String, String) {
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    http_request(address, &request)
+}
+
+#[test]
+fn http_fallback_serves_jsonrpc() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("HttpMcpPack");
+    make_fixture(&instance);
+    let server = Arc::new(Mutex::new(McpServer::new(None)));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_for_thread = Arc::clone(&server);
+    thread::spawn(move || serve_http(listener, server_for_thread));
+
+    let (status, body) = http_request(
+        address,
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let health: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(health["status"], "ok");
+
+    let (status, body) = post_mcp(
+        address,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "open_pack",
+                "arguments": { "path": instance.to_string_lossy() }
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    let overview: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(overview["pack"]["name"], "HttpMcpPack");
+
+    let (status, body) = post_mcp(
+        address,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "set_overlap_verdict",
+                "arguments": {
+                    "candidateId": "rule:energy",
+                    "verdict": "different",
+                    "reason": "разные задачи"
+                }
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    let saved: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(saved["effective"]["verdict"], "different");
+    assert!(instance
+        .join("config/fixpack/fixpack-overlaps-review.json")
+        .is_file());
+
+    let (status, body) = post_mcp(address, "{bad json");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let parse_error: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parse_error["error"]["code"], -32700);
+
+    let (status, _) = post_mcp(
+        address,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })
+        .to_string(),
+    );
+    assert_eq!(status, "HTTP/1.1 202 Accepted");
+
+    let (status, _) = http_request(
+        address,
+        "GET /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, "HTTP/1.1 405 Method Not Allowed");
+
+    let long_line = format!(
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Big: {}\r\n\r\n",
+        "a".repeat(20 * 1024)
+    );
+    let (status, _) = http_request(address, &long_line);
+    assert_eq!(status, "HTTP/1.1 431 Request Header Fields Too Large");
+
+    let mut many_headers = String::from("GET /health HTTP/1.1\r\nHost: localhost\r\n");
+    for index in 0..80 {
+        many_headers.push_str(&format!("X-{index}: {}\r\n", "b".repeat(900)));
+    }
+    many_headers.push_str("\r\n");
+    let (status, _) = http_request(address, &many_headers);
+    assert_eq!(status, "HTTP/1.1 431 Request Header Fields Too Large");
+}
+
+#[test]
+fn binary_speaks_mcp_over_stdio() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("StdioMcpPack");
+    make_fixture(&instance);
+    let cache = temp.path().join("cache");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fixpack-mcp"))
+        .args([
+            "--pack",
+            instance.to_str().unwrap(),
+            "--cache-dir",
+            cache.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            })
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "get_pack_overview", "arguments": {} }
+            })
+        )
+        .unwrap();
+    }
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut init_line = String::new();
+    reader.read_line(&mut init_line).unwrap();
+    let init: Value = serde_json::from_str(&init_line).unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "fixpack-mcp");
+
+    let mut overview_line = String::new();
+    reader.read_line(&mut overview_line).unwrap();
+    let overview_response: Value = serde_json::from_str(&overview_line).unwrap();
+    let text = overview_response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let overview: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(overview["pack"]["name"], "StdioMcpPack");
+
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}

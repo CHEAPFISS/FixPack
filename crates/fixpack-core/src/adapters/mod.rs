@@ -1,0 +1,10 @@
+//! Adapters that read external files and formats into domain types. Each module
+//! has its own error enum; `application` maps them to user-facing errors.
+
+pub mod fabric;
+pub mod index;
+pub mod jar;
+pub mod neoforge;
+pub mod pack;
+pub mod review;
+pub mod sha1;

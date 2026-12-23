@@ -1,0 +1,415 @@
+import { useMemo, useState } from "react";
+
+import { overlapConfidenceLabels, plural } from "../lib/format";
+import type {
+  AiVerdict,
+  FunctionalOverlap,
+  IndexSimilarity,
+  OverlapConfidence,
+  ReviewVerdict,
+  SuggestedOverlap,
+} from "../lib/types";
+
+interface OverlapsTabProps {
+  overlaps: FunctionalOverlap[];
+  indexSimilarities: IndexSimilarity[];
+  suggestedOverlaps: SuggestedOverlap[];
+  reviewWarnings: string[];
+  onSelectMod: (key: string) => void;
+  onDecideOverlap: (candidateId: string, verdict: ReviewVerdict | null) => Promise<void>;
+}
+
+type ConfidenceFilter = "all" | OverlapConfidence;
+
+const FILTERS: Array<{ id: ConfidenceFilter; label: string }> = [
+  { id: "all", label: "Все" },
+  { id: "high", label: "Высокая" },
+  { id: "medium", label: "Средняя" },
+];
+
+const VERDICT_LABELS: Record<ReviewVerdict, string> = {
+  same_function: "одно и то же",
+  different: "не одно и то же",
+  compatible_addition: "совместимое дополнение",
+};
+
+const VERDICT_OPTIONS: Array<{ id: ReviewVerdict; label: string }> = [
+  { id: "same_function", label: "Одно и то же" },
+  { id: "different", label: "Не одно и то же" },
+  { id: "compatible_addition", label: "Совместимое дополнение" },
+];
+
+function verdictLabel(verdict: ReviewVerdict, source: "ai" | "user"): string {
+  return `${source === "user" ? "Вы" : "ИИ"}: ${VERDICT_LABELS[verdict] ?? verdict}`;
+}
+
+function similarityCandidateId(similarity: IndexSimilarity): string | null {
+  const ids = similarity.mods.map((mod) => mod.modId);
+  if (ids.length !== 2) {
+    return null;
+  }
+  return `index:${[...ids].sort().join(":")}`;
+}
+
+function isRejected(ai: AiVerdict | null): boolean {
+  return ai?.source === "ai" && ai.verdict === "different";
+}
+
+export function OverlapsTab({
+  overlaps,
+  indexSimilarities,
+  suggestedOverlaps,
+  reviewWarnings,
+  onSelectMod,
+  onDecideOverlap,
+}: OverlapsTabProps) {
+  const [filter, setFilter] = useState<ConfidenceFilter>("all");
+  const [category, setCategory] = useState("");
+  const [showRejected, setShowRejected] = useState(false);
+  const [pendingCandidate, setPendingCandidate] = useState<string | null>(null);
+
+  async function handleDecide(candidateId: string, verdict: ReviewVerdict | null) {
+    if (pendingCandidate !== null) {
+      return;
+    }
+    setPendingCandidate(candidateId);
+    try {
+      await onDecideOverlap(candidateId, verdict);
+    } finally {
+      setPendingCandidate(null);
+    }
+  }
+
+  const categories = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const overlap of overlaps) {
+      map.set(overlap.category, overlap.label);
+    }
+    return [...map.entries()].sort((a, b) => a[1].localeCompare(b[1], "ru"));
+  }, [overlaps]);
+
+  const rejectedCount = useMemo(
+    () =>
+      overlaps.filter((overlap) => isRejected(overlap.ai)).length +
+      indexSimilarities.filter((similarity) => isRejected(similarity.ai)).length,
+    [overlaps, indexSimilarities],
+  );
+
+  const filtered = useMemo(
+    () =>
+      overlaps.filter(
+        (overlap) =>
+          (filter === "all" || overlap.confidence === filter) &&
+          (category === "" || overlap.category === category) &&
+          (showRejected || !isRejected(overlap.ai)),
+      ),
+    [overlaps, filter, category, showRejected],
+  );
+
+  const filteredSimilarities = useMemo(
+    () =>
+      indexSimilarities.filter(
+        (similarity) =>
+          (filter === "all" || similarity.confidence === filter) &&
+          (showRejected || !isRejected(similarity.ai)),
+      ),
+    [indexSimilarities, filter, showRejected],
+  );
+
+  const filteredSuggested = useMemo(
+    () =>
+      suggestedOverlaps.filter((item) => filter === "all" || item.confidence === filter),
+    [suggestedOverlaps, filter],
+  );
+
+  const showSimilarities = category === "" && filteredSimilarities.length > 0;
+  const showSuggested = category === "" && filteredSuggested.length > 0;
+  const total = overlaps.length + indexSimilarities.length + suggestedOverlaps.length;
+
+  return (
+    <div className="items-tab">
+      <div className="mods-toolbar">
+        <span className="muted">
+          {total === 0
+            ? "Кандидатов в повторы нет"
+            : `Найдено ${overlaps.length} ${plural(overlaps.length, "группа", "группы", "групп")} пересечений` +
+              (indexSimilarities.length > 0
+                ? `, ${indexSimilarities.length} ${plural(indexSimilarities.length, "пара", "пары", "пар")} по индексу`
+                : "") +
+              (suggestedOverlaps.length > 0
+                ? `, ${suggestedOverlaps.length} ${plural(suggestedOverlaps.length, "предложение", "предложения", "предложений")} ИИ`
+                : "")}
+        </span>
+        <div className="filter-group">
+          {FILTERS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={`filter-chip ${filter === item.id ? "active" : ""}`}
+              onClick={() => setFilter(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+          {rejectedCount > 0 && (
+            <button
+              type="button"
+              className={`filter-chip ${showRejected ? "active" : ""}`}
+              onClick={() => setShowRejected((value) => !value)}
+            >
+              {showRejected
+                ? "Скрыть отклонённые ИИ"
+                : `Показать отклонённые ИИ (${rejectedCount})`}
+            </button>
+          )}
+        </div>
+        {overlaps.length > 0 && (
+          <select
+            className="select-input"
+            aria-label="Фильтр по категории"
+            value={category}
+            onChange={(event) => setCategory(event.target.value)}
+          >
+            <option value="">Все категории</option>
+            {categories.map(([id, label]) => (
+              <option key={id} value={id}>
+                {label}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+      <div className="muted overlap-section-note">
+        Вердикты ИИ приходят через MCP-сервер <span className="mono">fixpack-mcp</span>; после
+        работы агента нажмите «Обновить». Ручные решения на карточках имеют приоритет.
+      </div>
+      {reviewWarnings.length > 0 && (
+        <div className="items-warning" role="status">
+          {reviewWarnings.join(" ")}
+        </div>
+      )}
+      {total === 0 ? (
+        <div className="empty-panel">
+          <h3>Повторы функционала не найдены</h3>
+          <p>
+            Правила проверяют курируемые пары модов (мини-карты, рендерер, JEI/REI/EMI,
+            хранение, рюкзаки и т.д.) и ключевые слова в ID и названии модов. Если
+            загружен индекс предметов, дополнительно сравниваются теги, токены предметов
+            и шаблоны рецептов. Подключите MCP-сервер fixpack-mcp к ИИ-агенту, чтобы он
+            проверил кандидатов и сохранил вердикты, либо примите решения вручную.
+          </p>
+        </div>
+      ) : filtered.length === 0 && !showSimilarities && !showSuggested ? (
+        <div className="empty-state">
+          {rejectedCount > 0 && !showRejected
+            ? "Все кандидаты отклонены ИИ — включите «Показать отклонённые ИИ»."
+            : "Нет групп с выбранными фильтрами."}
+        </div>
+      ) : (
+        <div className="overlap-list">
+          {filtered.map((overlap) => {
+            const candidateId = `rule:${overlap.category}`;
+            return (
+              <article key={overlap.category} className="overlap-card">
+                <div className="overlap-header">
+                  <div>
+                    <h3>{overlap.label}</h3>
+                    <div className="mono muted">{overlap.category}</div>
+                  </div>
+                  <span className={`chip confidence-${overlap.confidence}`}>
+                    {overlapConfidenceLabels[overlap.confidence] ?? overlap.confidence}
+                  </span>
+                </div>
+                <p className="overlap-reason">{overlap.reason}</p>
+                <AiVerdictRow ai={overlap.ai} />
+                <DecisionControls
+                  candidateId={candidateId}
+                  current={overlap.ai}
+                  pendingCandidate={pendingCandidate}
+                  onDecide={handleDecide}
+                />
+                <div className="overlap-mods">
+                  {overlap.mods.map((mod) => (
+                    <button
+                      key={mod.key}
+                      type="button"
+                      className="mod-link"
+                      onClick={() => onSelectMod(mod.key)}
+                    >
+                      {mod.name} <span className="mono muted">{mod.modId}</span>
+                    </button>
+                  ))}
+                </div>
+              </article>
+            );
+          })}
+          {showSuggested && (
+            <>
+              <h3 className="overlap-section-title">Предложено ИИ</h3>
+              <p className="muted overlap-section-note">
+                Пары, которых не было в правилах и Jaccard. Требуют проверки пользователем.
+              </p>
+              {filteredSuggested.map((item) => (
+                <article
+                  key={`ai:${item.mods.map((mod) => mod.modId).join(":")}`}
+                  className="overlap-card"
+                >
+                  <div className="overlap-header">
+                    <div>
+                      <h3>{item.mods.map((mod) => mod.name).join(" и ")}</h3>
+                      <div className="mono muted">
+                        {item.mods.map((mod) => mod.modId).join(" / ")}
+                      </div>
+                    </div>
+                    <div className="overlap-badges">
+                      <span className="chip confidence-medium">
+                        {verdictLabel(item.verdict, "ai")}
+                      </span>
+                      <span className={`chip confidence-${item.confidence}`}>
+                        {overlapConfidenceLabels[item.confidence] ?? item.confidence}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="overlap-reason">{item.reason || "Обоснование не указано."}</p>
+                  {item.category && <div className="muted">Категория: {item.category}</div>}
+                  <div className="overlap-mods">
+                    {item.mods.map((mod) => (
+                      <button
+                        key={mod.key}
+                        type="button"
+                        className="mod-link"
+                        onClick={() => onSelectMod(mod.key)}
+                      >
+                        {mod.name} <span className="mono muted">{mod.modId}</span>
+                      </button>
+                    ))}
+                  </div>
+                </article>
+              ))}
+            </>
+          )}
+          {showSimilarities && (
+            <>
+              <h3 className="overlap-section-title">Пересечения по данным индекса</h3>
+              <p className="muted overlap-section-note">
+                Пары модов с похожими тегами, названиями предметов или шаблонами рецептов.
+                Это эвристика по снимку индекса, а не ошибка сборки.
+              </p>
+              {filteredSimilarities.map((similarity) => {
+                const candidateId = similarityCandidateId(similarity);
+                return (
+                  <article
+                    key={similarity.mods.map((mod) => mod.modId).join(":")}
+                    className="overlap-card"
+                  >
+                    <div className="overlap-header">
+                      <div>
+                        <h3>{similarity.mods.map((mod) => mod.name).join(" и ")}</h3>
+                        <div className="mono muted">
+                          {similarity.mods.map((mod) => mod.modId).join(" / ")}
+                        </div>
+                      </div>
+                      <div className="overlap-badges">
+                        <span className="chip confidence-medium">
+                          Сходство {Math.round(similarity.score * 100)}%
+                        </span>
+                        <span className={`chip confidence-${similarity.confidence}`}>
+                          {overlapConfidenceLabels[similarity.confidence] ??
+                            similarity.confidence}
+                        </span>
+                      </div>
+                    </div>
+                    <p className="overlap-reason">{similarity.reason}</p>
+                    <AiVerdictRow ai={similarity.ai} />
+                    {candidateId && (
+                      <DecisionControls
+                        candidateId={candidateId}
+                        current={similarity.ai}
+                        pendingCandidate={pendingCandidate}
+                        onDecide={handleDecide}
+                      />
+                    )}
+                    <div className="overlap-mods">
+                      {similarity.mods.map((mod) => (
+                        <button
+                          key={mod.key}
+                          type="button"
+                          className="mod-link"
+                          onClick={() => onSelectMod(mod.key)}
+                        >
+                          {mod.name} <span className="mono muted">{mod.modId}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </article>
+                );
+              })}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AiVerdictRow({ ai }: { ai: AiVerdict | null }) {
+  if (!ai) {
+    return null;
+  }
+  // `different` verdicts stay hidden by default; the parent toggles them.
+  return (
+    <div
+      className={`overlap-ai ${isRejected(ai) ? "rejected" : ""} ${
+        ai.source === "user" ? "manual" : ""
+      }`}
+    >
+      <span className="chip">{verdictLabel(ai.verdict, ai.source)}</span>
+      {ai.reason && <span className="overlap-reason">{ai.reason}</span>}
+      {ai.category && <span className="muted">Категория: {ai.category}</span>}
+    </div>
+  );
+}
+
+function DecisionControls({
+  candidateId,
+  current,
+  pendingCandidate,
+  onDecide,
+}: {
+  candidateId: string;
+  current: AiVerdict | null;
+  pendingCandidate: string | null;
+  onDecide: (candidateId: string, verdict: ReviewVerdict | null) => Promise<void>;
+}) {
+  const busy = pendingCandidate !== null;
+  const isPending = pendingCandidate === candidateId;
+  return (
+    <div className="overlap-decision" role="group" aria-label="Решение пользователя">
+      <span className="muted">{isPending ? "Сохранение…" : "Ваше решение:"}</span>
+      {VERDICT_OPTIONS.map((option) => {
+        const active = current?.source === "user" && current.verdict === option.id;
+        return (
+          <button
+            key={option.id}
+            type="button"
+            className={`btn ${active ? "active" : ""}`}
+            disabled={busy}
+            onClick={() => onDecide(candidateId, option.id)}
+          >
+            {option.label}
+          </button>
+        );
+      })}
+      {current?.source === "user" && (
+        <button
+          type="button"
+          className="btn"
+          disabled={busy}
+          onClick={() => onDecide(candidateId, null)}
+        >
+          Сбросить
+        </button>
+      )}
+    </div>
+  );
+}

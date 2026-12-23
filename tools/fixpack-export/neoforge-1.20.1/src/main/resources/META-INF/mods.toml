@@ -1,0 +1,23 @@
+modLoader = "javafml"
+loaderVersion = "[47,)"
+license = "MIT"
+
+[[mods]]
+modId = "fixpack_export"
+version = "0.1.0"
+displayName = "FixPack Export"
+description = "Exports items, recipes and tags into fixpack-index.json for the FixPack app."
+
+[[dependencies.fixpack_export]]
+modId = "neoforge"
+type = "required"
+versionRange = "[47,)"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.fixpack_export]]
+modId = "minecraft"
+type = "required"
+versionRange = "[1.20.1,1.20.2)"
+ordering = "NONE"
+side = "BOTH"
