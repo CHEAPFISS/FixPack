@@ -16,7 +16,7 @@ MCP-сервер для вердиктов ИИ, ручные решения п�
 - **Ядро:** Rust (`crates/fixpack-core`), без зависимости от Tauri и UI.
 - **MCP-сервер:** Rust (`crates/fixpack-mcp`), stdio (JSON-RPC 2.0) + запасной HTTP-режим;
   зависит только от `fixpack-core` и `serde_json`.
-- **Оболочка:** Tauri 2 (`src-tauri`), IPC-команды + диалоги.
+- **Оболочка:** Tauri 2 (`src-tauri`), IPC-команды, диалоги, запуск sidecar `fixpack-mcp`.
 - **UI:** React 19 + TypeScript + Vite, граф на `@xyflow/react`.
 - **Пакетный менеджер:** pnpm. Запуск Tauri — `cargo tauri` (CLI установлен глобально).
 
@@ -50,6 +50,9 @@ crates/fixpack-mcp/        # MCP-сервер (stdio + HTTP fallback), толь�
   tests/mcp.rs             # тесты протокола, инструментов, HTTP и stdio
 src-tauri/                 # композиция: Tauri-команды, capabilities, конфиг, app-cache
   src/lib.rs               # analyze_pack, save_overlap_decision, save_report
+  src/mcp.rs               # запуск/остановка/статус sidecar fixpack-mcp
+scripts/
+  stage-mcp-sidecar.sh     # staged-бинарник fixpack-mcp для Tauri externalBin
 src/                       # React-фронтенд
   lib/types.ts             # типы ответа ядра (синхронны с serde camelCase)
   lib/ipc.ts               # все вызовы invoke/диалогов — только здесь
@@ -57,7 +60,7 @@ src/                       # React-фронтенд
   lib/format.ts            # русские подписи, склонения
   lib/report.ts            # Markdown/JSON отчёт
   components/              # Welcome, PackHeader, ModGraph, ModNodeView, ModsTab,
-                           # ModDetails, ItemsTab, OverlapsTab, IssuesTab
+                           # ModDetails, ItemsTab, OverlapsTab, McpPanel, IssuesTab
   App.tsx, styles.css
 tools/fixpack-export/      # NeoForge-мод /fixpack export (1.20.1 и 1.21.1) + README
 docs/                      # PLAN.md, INDEX_FORMAT.md, OVERLAP_REVIEW_FORMAT.md, MCP.md, ARCHITECTURE.md
@@ -78,7 +81,7 @@ docs/                      # PLAN.md, INDEX_FORMAT.md, OVERLAP_REVIEW_FORMAT.md,
 - `crates/fixpack-mcp` — транспортная оболочка (JSON-RPC, инструменты, HTTP); только вызывает
   сценарии `fixpack-core`, логики анализа не содержит.
 - `src-tauri` — только тонкие команды, app-cache root для кэшей индекса и jar, регистрация
-  плагинов, без логики анализа.
+  плагинов и управление процессом `fixpack-mcp` (`mcp.rs`), без логики анализа.
 - Фронтенд не знает о Rust-модулях, только о JSON-типах из `src/lib/types.ts`.
   При изменении serde-структур обновляй `types.ts` синхронно.
 
@@ -92,6 +95,7 @@ pnpm build                # tsc --noEmit + vite build
 cargo test -p fixpack-core
 cargo build -p fixpack-mcp
 cargo test -p fixpack-mcp
+bash scripts/stage-mcp-sidecar.sh debug  # staged sidecar для cargo check/test -p fixpack
 cargo check -p fixpack    # компиляция Tauri-оболочки
 cargo check -p fixpack-mcp
 cargo fmt --all -- --check
@@ -101,7 +105,8 @@ cargo tauri build         # сборка бандла
 Перед завершением правок: `pnpm build` (если менялся фронтенд) и
 `cargo test -p fixpack-core` (если менялось ядро). Для изменений в `fixpack-mcp`
 дополнительно `cargo test -p fixpack-mcp` и `cargo check -p fixpack-mcp`; для `src-tauri` —
-`cargo check -p fixpack`.
+`bash scripts/stage-mcp-sidecar.sh debug` и `cargo check -p fixpack` (а также
+`cargo test -p fixpack`).
 
 ## Соглашения
 
@@ -173,9 +178,9 @@ cargo tauri build         # сборка бандла
   `docs/OVERLAP_REVIEW_FORMAT.md`, запуск/инструменты — `docs/MCP.md`.
 - UI: выбор папки, обзор сборки, граф модов (слоями, фильтр «без связей»), список модов
   с поиском/фильтром статуса, предметы, повторы (фильтры уверенности/категории, ручные
-  решения, подсказка про MCP), список проблем, карточка мода с зависимостями, кнопка
-  «Обновить» в шапке (перечитывает сборку и вердикты после работы агента), экспорт отчёта
-  в `.md`/`.json`.
+  решения, панель MCP с запуском/остановкой sidecar и копированием stdio-конфига),
+  список проблем, карточка мода с зависимостями, кнопка «Обновить» в шапке
+  (перечитывает сборку и вердикты после работы агента), экспорт отчёта в `.md`/`.json`.
 
 ## Известные ограничения
 
@@ -201,8 +206,11 @@ cargo tauri build         # сборка бандла
   `config/fixpack/fixpack-overlaps-manual.json` (или рядом с существующим файлом),
   перекрывают ИИ и видны в UI/отчёте; для `suggestedPairs` ручные решения пока не
   поддерживаются. Битые записи в файлах дают предупреждения/ошибку записи, существующий
-  повреждённый файл не перезаписывается. MCP-сервер не запускается приложением
-  автоматически; HTTP-режим только локальный, без TLS/авторизации.
+  повреждённый файл не перезаписывается. MCP-сервер запускается вручную из панели
+  «Повторы» (sidecar в HTTP-режиме) или MCP-клиентом; автозапуска при старте нет,
+  HTTP-режим только локальный, без TLS/авторизации, но `POST /mcp` требует
+  `Content-Type: application/json` и отклоняет кросс-доменные запросы браузера; процесс
+  останавливается кнопкой и при выходе из приложения.
 - Сигнатуры jar покрывают только имена записей central directory (пакеты, namespaces,
   имена рецептов, mixin-конфиги) без распаковки содержимого и lang-ключей; сигнал jar-
   пересечений всегда `medium`, многосигнального скоринга и уровня `low` пока нет.

@@ -1050,6 +1050,9 @@ fn handle_http_connection(
     let target = parts.next().unwrap_or("");
     let path = target.split('?').next().unwrap_or(target);
     let mut content_length = 0usize;
+    let mut content_type: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
     loop {
         let line = match read_http_line(&mut reader, MAX_HTTP_HEADER_LINE)? {
             HttpLine::Eof => break,
@@ -1079,8 +1082,10 @@ fn handle_http_connection(
             break;
         }
         if let Some((name, value)) = trimmed.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                match value.trim().parse::<usize>() {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                match value.parse::<usize>() {
                     Ok(length) => content_length = length,
                     Err(_) => {
                         return write_response(
@@ -1092,6 +1097,12 @@ fn handle_http_connection(
                         );
                     }
                 }
+            } else if name.eq_ignore_ascii_case("content-type") {
+                content_type = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+                sec_fetch_site = Some(value.to_string());
             }
         }
     }
@@ -1111,6 +1122,36 @@ fn handle_http_connection(
 
     match (method, path) {
         ("POST", "/mcp") | ("POST", "/") => {
+            let is_json = content_type.as_deref().is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+            });
+            if !is_json {
+                return write_response(
+                    &mut stream,
+                    "415 Unsupported Media Type",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"Content-Type must be application/json"}"#,
+                    &[],
+                );
+            }
+            let cross_origin = origin
+                .as_deref()
+                .is_some_and(|value| !is_local_origin(value))
+                || sec_fetch_site
+                    .as_deref()
+                    .is_some_and(|value| !is_local_fetch_site(value));
+            if cross_origin {
+                return write_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"cross-origin requests are not allowed"}"#,
+                    &[],
+                );
+            }
             let response = match serde_json::from_slice::<Value>(&body) {
                 Ok(request) => match server.lock() {
                     Ok(mut server) => server.handle_request(&request),
@@ -1169,6 +1210,29 @@ fn handle_http_connection(
             &[],
         ),
     }
+}
+
+fn is_local_origin(origin: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().map(|host| format!("[{host}]"))
+    } else {
+        authority.split(':').next().map(str::to_string)
+    };
+    matches!(
+        host.as_deref(),
+        Some("localhost") | Some("127.0.0.1") | Some("[::1]") | Some("::1")
+    )
+}
+
+fn is_local_fetch_site(value: &str) -> bool {
+    value.eq_ignore_ascii_case("same-origin") || value.eq_ignore_ascii_case("none")
 }
 
 fn write_json(stream: &mut TcpStream, status: &str, value: &Value) -> std::io::Result<()> {

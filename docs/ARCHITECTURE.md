@@ -30,7 +30,12 @@ MCP client (ИИ)    ──stdio/HTTP──▶  crates/fixpack-mcp/  ──▶  
   инструменты, stdio и запасной HTTP-транспорт. Вызывает только сценарии `fixpack-core`
   (`LoadOptions` + `cache_dir`), логики анализа не содержит.
 - `src-tauri/src/lib.rs` — тонкая оболочка: Tauri-команды, путь к app-cache, регистрация
-  плагина диалогов. Логики анализа и разбора файлов здесь нет.
+  плагина диалогов и state `McpState`. Логики анализа и разбора файлов здесь нет.
+- `src-tauri/src/mcp.rs` — управление процессом `fixpack-mcp` (тонкая композиция):
+  выбор свободного локального порта, запуск sidecar в HTTP-режиме с `--pack`/`--index`/
+  `--cache-dir`, статус, остановка и гарантированное завершение при выходе; поиск
+  бинарника (`FIXPACK_MCP_BIN`, рядом с exe, `target/debug`). Логики MCP-инструментов
+  или анализа здесь нет.
 - `src/` — React/TypeScript. Не знает о Rust-модулях, работает только с JSON-типами из
   `src/lib/types.ts`; все `invoke` и нативные диалоги находятся в `src/lib/ipc.ts`.
 
@@ -53,6 +58,7 @@ MCP client (ИИ)    ──stdio/HTTP──▶  crates/fixpack-mcp/  ──▶  
 | `adapters/sha1.rs` | Собственный потоковый SHA-1 (`Sha1::update`/`finish_hex`, `sha1_hex`) для ключей кэша (не для безопасности); новых зависимостей не требует. |
 | `application.rs` | `LoadOptions { index_path, cache_dir }`, `ImportError`; сценарии загрузки/анализа, сохранения/очистки AI-вердиктов и предложенных пар, ручных решений. |
 | `crates/fixpack-mcp` | MCP-сервер: JSON-RPC `initialize`/`ping`/`tools/list`/`tools/call`, 11 инструментов, stdio и HTTP-транспорт (`POST /mcp`, `GET /health`). |
+| `src-tauri/src/mcp.rs` | Управление дочерним процессом `fixpack-mcp` из UI: подбор свободного порта, `--http`/`--pack`/`--index`/`--cache-dir`, статус, остановка при выходе. |
 
 ## 3. Поток данных: от выбора сборки до `PackAnalysis`
 
@@ -253,8 +259,8 @@ MCP client (ИИ)    ──stdio/HTTP──▶  crates/fixpack-mcp/  ──▶  
 4. Добавьте unit-тесты в модуль и интеграционный тест в `crates/fixpack-core/tests/` на
    временных фикстурах (`tempfile`); для MCP — тест в `crates/fixpack-mcp/tests/mcp.rs`.
    Проверьте `cargo fmt --all -- --check`, `cargo test -p fixpack-core`,
-   `cargo test -p fixpack-mcp`, `cargo check -p fixpack`, `cargo check -p fixpack-mcp`,
-   `pnpm build`.
+   `cargo test -p fixpack-mcp`, `bash scripts/stage-mcp-sidecar.sh debug`,
+   `cargo check -p fixpack`, `cargo check -p fixpack-mcp`, `pnpm build`.
 
 ### Ограничения архитектуры
 

@@ -228,6 +228,8 @@ export default function App() {
           )}
           {tab === "overlaps" && (
             <OverlapsTab
+              packPath={analysis.pack.sourcePath}
+              indexPath={indexOverride}
               overlaps={analysis.items.functionalOverlaps}
               indexSimilarities={analysis.items.indexSimilarities}
               suggestedOverlaps={analysis.items.suggestedOverlaps}

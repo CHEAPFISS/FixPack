@@ -1,6 +1,8 @@
 //! Tauri shell: thin IPC commands over `fixpack-core` plus dialog plugin
 //! registration. No analysis logic lives here.
 
+mod mcp;
+
 use std::path::{Path, PathBuf};
 
 use fixpack_core::domain::overlap_review::ReviewVerdict;
@@ -8,7 +10,7 @@ use fixpack_core::{LoadOptions, PackAnalysis};
 use tauri::Manager;
 
 /// App-cache root for parsed-index and jar-metadata cache files.
-fn fixpack_cache_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+pub(crate) fn fixpack_cache_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
     app.path()
         .app_cache_dir()
         .ok()
@@ -63,13 +65,24 @@ fn save_overlap_decision(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(mcp::McpState::default())
         .invoke_handler(tauri::generate_handler![
             analyze_pack,
             save_report,
-            save_overlap_decision
+            save_overlap_decision,
+            mcp::start_mcp_server,
+            mcp::stop_mcp_server,
+            mcp::mcp_server_status
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running FixPack");
+        .build(tauri::generate_context!())
+        .expect("error while building FixPack");
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(state) = handle.try_state::<mcp::McpState>() {
+                state.shutdown();
+            }
+        }
+    });
 }
