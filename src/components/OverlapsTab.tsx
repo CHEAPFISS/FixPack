@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 
 import { overlapConfidenceLabels, plural } from "../lib/format";
+import { McpPanel } from "./McpPanel";
 import type {
   AiVerdict,
   FunctionalOverlap,
@@ -11,6 +12,8 @@ import type {
 } from "../lib/types";
 
 interface OverlapsTabProps {
+  packPath: string;
+  indexPath: string | null;
   overlaps: FunctionalOverlap[];
   indexSimilarities: IndexSimilarity[];
   suggestedOverlaps: SuggestedOverlap[];
@@ -56,6 +59,8 @@ function isRejected(ai: AiVerdict | null): boolean {
 }
 
 export function OverlapsTab({
+  packPath,
+  indexPath,
   overlaps,
   indexSimilarities,
   suggestedOverlaps,
@@ -128,6 +133,7 @@ export function OverlapsTab({
 
   return (
     <div className="items-tab">
+      <McpPanel packPath={packPath} indexPath={indexPath} />
       <div className="mods-toolbar">
         <span className="muted">
           {total === 0
@@ -179,9 +185,10 @@ export function OverlapsTab({
           </select>
         )}
       </div>
-      <div className="muted overlap-section-note">
-        Вердикты ИИ приходят через MCP-сервер <span className="mono">fixpack-mcp</span>; после
-        работы агента нажмите «Обновить». Ручные решения на карточках имеют приоритет.
+      <div className="muted overlap-section-note overlap-mcp-hint">
+        Вердикты ИИ приходят через MCP-сервер <span className="mono">fixpack-mcp</span>: запустите
+        его в панели выше или скопируйте stdio-конфиг для внешнего агента. После работы агента
+        нажмите «Обновить». Ручные решения на карточках имеют приоритет.
       </div>
       {reviewWarnings.length > 0 && (
         <div className="items-warning" role="status">

@@ -4,7 +4,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
-import type { PackAnalysis, ReviewVerdict } from "./types";
+import type { McpServerStatus, PackAnalysis, ReviewVerdict } from "./types";
 
 /** Returns the selected directory or `null` when the dialog is cancelled. */
 export async function pickPackDirectory(): Promise<string | null> {
@@ -75,4 +75,25 @@ export function saveOverlapDecision(
     verdict,
     indexPath,
   });
+}
+
+/** Returns the current status of the locally spawned `fixpack-mcp` process. */
+export function getMcpServerStatus(): Promise<McpServerStatus> {
+  return invoke<McpServerStatus>("mcp_server_status");
+}
+
+/** Starts (or restarts) `fixpack-mcp` for the given pack and optional index. */
+export function startMcpServer(
+  path: string,
+  indexPath?: string | null,
+): Promise<McpServerStatus> {
+  return invoke<McpServerStatus>("start_mcp_server", {
+    path,
+    indexPath: indexPath ?? null,
+  });
+}
+
+/** Stops the spawned `fixpack-mcp` process; safe when nothing is running. */
+export function stopMcpServer(): Promise<McpServerStatus> {
+  return invoke<McpServerStatus>("stop_mcp_server");
 }

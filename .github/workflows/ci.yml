@@ -45,4 +45,6 @@ jobs:
       - run: cargo test -p fixpack-core
       - run: cargo test -p fixpack-mcp
       - run: cargo check -p fixpack-mcp
+      - run: bash scripts/stage-mcp-sidecar.sh debug
       - run: cargo check -p fixpack
+      - run: cargo test -p fixpack

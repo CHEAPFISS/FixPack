@@ -599,6 +599,34 @@ fn http_fallback_serves_jsonrpc() {
     );
     assert_eq!(status, "HTTP/1.1 405 Method Not Allowed");
 
+    let (status, _) = http_request(
+        address,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{{}}",
+            "{}".len()
+        ),
+    );
+    assert_eq!(status, "HTTP/1.1 415 Unsupported Media Type");
+
+    let (status, _) = http_request(
+        address,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nOrigin: https://evil.example\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{{}}",
+            "{}".len()
+        ),
+    );
+    assert_eq!(status, "HTTP/1.1 403 Forbidden");
+
+    let payload = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let (status, _) = http_request(
+        address,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nOrigin: http://localhost:7147\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        ),
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+
     let long_line = format!(
         "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Big: {}\r\n\r\n",
         "a".repeat(20 * 1024)

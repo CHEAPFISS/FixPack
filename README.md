@@ -54,7 +54,8 @@ FixPack — приложение для анализа сборок Minecraft (N
 - **Ядро:** Rust (`crates/fixpack-core`), не зависит от Tauri и UI.
 - **MCP-сервер:** Rust (`crates/fixpack-mcp`), stdio + запасной HTTP-транспорт; зависит
   только от `fixpack-core` и `serde_json`.
-- **Оболочка:** Tauri 2 (`src-tauri`), IPC-команды и плагин диалогов.
+- **Оболочка:** Tauri 2 (`src-tauri`), IPC-команды, плагин диалогов и запуск sidecar
+  `fixpack-mcp` из UI.
 - **UI:** React 19, TypeScript, Vite, граф на `@xyflow/react`.
 - **Пакетный менеджер:** pnpm.
 
@@ -89,6 +90,9 @@ crates/fixpack-mcp/
   tests/mcp.rs               # тесты протокола, инструментов, HTTP и stdio-бинарника
 src-tauri/                   # Tauri-команды, capabilities, конфиг, app-cache
   src/lib.rs                 # analyze_pack, save_report, save_overlap_decision
+  src/mcp.rs                 # запуск/остановка/статус sidecar fixpack-mcp
+scripts/
+  stage-mcp-sidecar.sh       # staged-бинарник fixpack-mcp для Tauri externalBin
 src/                         # React-фронтенд
   lib/types.ts               # типы ответа ядра (синхронны с serde camelCase)
   lib/ipc.ts                 # все invoke и диалоги — только здесь
@@ -96,7 +100,7 @@ src/                         # React-фронтенд
   lib/format.ts              # русские подписи и склонения
   lib/report.ts              # Markdown/JSON отчёт
   components/                # Welcome, PackHeader, ModGraph, ModNodeView, ModsTab,
-                             # ModDetails, ItemsTab, OverlapsTab, IssuesTab
+                             # ModDetails, ItemsTab, OverlapsTab, McpPanel, IssuesTab
   App.tsx, styles.css
 tools/fixpack-export/        # NeoForge-мод /fixpack export (1.20.1 и 1.21.1) + README
 docs/
@@ -121,7 +125,9 @@ pnpm build                # tsc --noEmit + vite build
 cargo test -p fixpack-core
 cargo build -p fixpack-mcp
 cargo test -p fixpack-mcp
+bash scripts/stage-mcp-sidecar.sh debug  # staged sidecar для Tauri externalBin
 cargo check -p fixpack    # проверка Tauri-оболочки
+cargo test -p fixpack
 cargo check -p fixpack-mcp
 cargo fmt --all -- --check
 ```
@@ -155,8 +161,10 @@ gradle build
 - **Отчёт.** Кнопка «Экспорт отчёта» в шапке сборки открывает сохранение `.md` или `.json`
   (формат определяется расширением). JSON-отчёт не включает полные списки `items`/`recipes`,
   чтобы не раздувать файл; сводка, проблемы, моды, повторы и вердикты остаются.
-- **ИИ-проверка через MCP.** Соберите `fixpack-mcp` и подключите его к ИИ-агенту
-  (stdio-команда `target/debug/fixpack-mcp --pack <path>` или `--pack` + инструмент
+- **ИИ-проверка через MCP.** На вкладке «Повторы» панель MCP позволяет запустить
+  sidecar `fixpack-mcp` в HTTP-режиме (`127.0.0.1:7147` или следующий свободный порт),
+  остановить его и скопировать готовый stdio-конфиг для внешнего агента. Можно также
+  запускать сервер вручную (`fixpack-mcp --pack <path>` или `--pack` + инструмент
   `open_pack`; для HTTP — `--http 127.0.0.1:7147`). Агент вызывает инструменты
   `list_overlap_candidates`, `set_overlap_verdict`, `suggest_overlap_pair`, поиск по
   индексу и др.; вердикты и предложенные пары сохраняются в
@@ -197,9 +205,13 @@ gradle build
   предупреждением (лимит 16 МиБ, `schemaVersion <= 1`); существующий файл с битыми
   записями не перезаписывается инструментами. Ручные решения для `suggestedPairs` пока не
   поддерживаются.
-- MCP-сервер не запускается приложением автоматически: его запускает MCP-клиент
-  пользователя (`fixpack-mcp --pack <path>` или stdio + `open_pack`). HTTP-режим — только
-  локальный (`127.0.0.1`), без TLS и авторизации.
+- MCP-сервер запускается вручную из панели «Повторы» (кнопка «Запустить MCP») или
+  MCP-клиентом пользователя; автозапуска при старте приложения и регистрации в
+  сторонних MCP-клиентах нет. HTTP-режим — только локальный (`127.0.0.1`), без TLS и
+  авторизации; `POST /mcp` требует `Content-Type: application/json` и отклоняет
+  кросс-доменные запросы браузера (`Origin`/`Sec-Fetch-Site`). Для
+  `cargo check/test -p fixpack` и бандла нужен staged sidecar
+  (`scripts/stage-mcp-sidecar.sh`).
 
 ## Документация
 

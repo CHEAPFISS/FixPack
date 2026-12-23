@@ -208,6 +208,17 @@ export interface ItemIndexView {
   reviewWarnings: string[];
 }
 
+export interface McpServerStatus {
+  running: boolean;
+  starting: boolean;
+  address: string | null;
+  packPath: string | null;
+  indexPath: string | null;
+  binaryPath: string | null;
+  cacheDir: string | null;
+  error: string | null;
+}
+
 /** Root payload returned by the `analyze_pack` command. */
 export interface PackAnalysis {
   pack: PackInfo;

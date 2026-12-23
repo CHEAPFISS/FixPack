@@ -7,7 +7,7 @@ FixPack не вызывает ИИ и не хранит API-ключи. Пров
 
 Сервер — отдельный бинарник в `crates/fixpack-mcp`, зависит только от `fixpack-core` и
 `serde_json`. Основной транспорт — stdio (JSON-RPC 2.0, по одному сообщению в строке),
-запасной — HTTP (`--http`, без запуска Tauri и UI).
+запасной — HTTP (`--http`; сервер также запускается из UI FixPack).
 
 ## Запуск
 
@@ -42,6 +42,29 @@ target/debug/fixpack-mcp --help
 Без `--pack` агент сначала вызывает `open_pack` с путём к сборке. Индекс подхватывается
 автоматически рядом с инстансом/сборкой (корень, `minecraft/`, `config/fixpack/`, для
 папки `mods` — рядом с ней) или передаётся через `--index`/`indexPath`.
+
+### Запуск из UI FixPack
+
+На вкладке «Повторы» есть панель «MCP-сервер для ИИ-агента»:
+
+- **«Запустить MCP»** запускает sidecar-бинарник `fixpack-mcp` в HTTP-режиме на
+  `127.0.0.1:7147` (или следующем свободном порту) с текущей сборкой, выбранным вручную
+  индексом (если есть) и app-cache в `--cache-dir`. Кнопка «Остановить» завершает процесс;
+  сервер также останавливается при выходе из приложения. Автозапуска при старте FixPack
+  нет — запуск только вручную.
+- Если после запуска открыть другую сборку или выбрать другой индекс, панель покажет
+  предупреждение и предложит «Перезапустить» сервер с новыми параметрами.
+- **«Скопировать stdio-конфиг»** копирует готовый JSON для MCP-клиента (путь к бинарнику,
+  `--pack`/`--index` текущей сборки и `--cache-dir`).
+- Статус сервера опрашивается, пока вкладка открыта; после сохранения вердиктов агентом
+  нажмите «Обновить» в шапке FixPack.
+
+Бинарник ищется так: переменная `FIXPACK_MCP_BIN`, затем `fixpack-mcp` рядом с
+исполняемым файлом приложения (sidecar в бандле), затем `target/debug/fixpack-mcp` в
+dev-режиме. Перед `cargo check -p fixpack` / `cargo test -p fixpack` и для бандла нужен
+staged-бинарник `src-tauri/binaries/fixpack-mcp-<target-triple>`: его готовит
+`bash scripts/stage-mcp-sidecar.sh [debug|release]` (это же делают `beforeDevCommand` и
+`beforeBuildCommand` в `src-tauri/tauri.conf.json`).
 
 ## Протокол
 
@@ -115,9 +138,15 @@ target/debug/fixpack-mcp --help
 target/debug/fixpack-mcp --pack /path/to/instance --http 127.0.0.1:7147
 ```
 
+Тот же режим запускает кнопка «Запустить MCP» в UI (с выбором свободного порта и
+app-cache).
+
 - `POST /mcp` (и `POST /`) — один JSON-RPC запрос в теле, ответ `application/json`.
   Уведомление без `id` → `202 Accepted`; ошибка разбора JSON → JSON-RPC `-32700` с
   HTTP `200`.
+- `POST` требует `Content-Type: application/json` (иначе `415`) и отклоняет
+  кросс-доменные запросы браузера: нелокальный `Origin` или `Sec-Fetch-Site` не из
+  `same-origin`/`none` → `403`. Это защита от CSRF с localhost, а не авторизация.
 - `GET /health` → `{"status":"ok","server":"fixpack-mcp"}`.
 - `GET /mcp` → `405 Method Not Allowed`; `DELETE /mcp` → `204 No Content`;
   `OPTIONS /mcp` и `/health` → `204` с `Allow`.

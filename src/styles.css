@@ -1201,3 +1201,73 @@ button {
   background: rgba(251, 191, 36, 0.14);
   color: #fde68a;
 }
+
+/* MCP panel */
+.mcp-panel {
+  margin: 12px 18px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcp-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px 16px;
+}
+
+.mcp-status-line {
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.mcp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  display: inline-block;
+}
+
+.mcp-dot.running {
+  background: var(--ok);
+}
+
+.mcp-dot.starting {
+  background: var(--warning);
+}
+
+.mcp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mcp-actions .btn {
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+
+.mcp-warning {
+  color: #fde68a;
+  font-size: 12.5px;
+}
+
+.mcp-error {
+  color: #fecaca;
+  font-size: 12.5px;
+}
+
+.overlap-mcp-hint {
+  padding: 0 18px;
+}
