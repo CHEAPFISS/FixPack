@@ -95,7 +95,7 @@ staged-бинарник `src-tauri/binaries/fixpack-mcp-<target-triple>`: его
 | `get_item_recipes` | `itemId`, `limit?` | Рецепты, где предмет — выход (`asOutput`) или ингредиент (`asIngredient`). |
 
 Вердикты: `same_function` (одно и то же), `different` (не одно и то же),
-`compatible_addition` (совместимое дополнение). `confidence`: `high` или `medium`.
+`compatible_addition` (совместимое дополнение). `confidence`: `high`, `medium` или `low`.
 Для `suggest_overlap_pair` допустимы только `same_function` и `compatible_addition`.
 
 Проверки при сохранении:

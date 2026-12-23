@@ -54,7 +54,7 @@ pub struct Dependency {
 }
 
 /// Lightweight content fingerprint of a jar used by overlap heuristics:
-/// class packages, resource namespaces, mixin configs and recipe names.
+/// class packages, resource namespaces, mixin configs, recipe names and lang keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JarFingerprint {
@@ -66,6 +66,8 @@ pub struct JarFingerprint {
     pub recipe_names: Vec<String>,
     /// Mixin config file names (`*.mixins.json`).
     pub mixins: Vec<String>,
+    /// Top-level translation keys from `assets/<ns>/lang/en_us.json`.
+    pub lang_keys: Vec<String>,
 }
 
 /// Normalized metadata of one mod declared in a jar metadata file.

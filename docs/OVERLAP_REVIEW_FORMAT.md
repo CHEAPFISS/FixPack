@@ -48,7 +48,7 @@ FixPack не вызывает ИИ сам и не хранит ключи. Ве�
 | `reviews[].candidateId` | да | `rule:<category>` (включая `rule:jar:<a>:<b>`) или `index:<a>:<b>`. Порядок модов в `index:` не важен, при записи ID сортируется. |
 | `reviews[].verdict` | да | `same_function`, `different` или `compatible_addition`. |
 | `reviews[].reason` | да | Непустое обоснование на русском (при сохранении обрезаются пробелы по краям). |
-| `reviews[].confidence` | нет | `high` или `medium` — уточнение уверенности ИИ. |
+| `reviews[].confidence` | нет | `high`, `medium` или `low` — уточнение уверенности ИИ. |
 | `reviews[].category` | нет | Уточнённая категория/метка от ИИ. |
 | `suggestedPairs[]` | нет | Пары, которых не было среди кандидатов правил/Jaccard. |
 | `suggestedPairs[].mods` | да | Ровно два разных существующих `modId` сборки. |

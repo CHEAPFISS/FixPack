@@ -8,6 +8,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use zip::ZipArchive;
 
 use super::sha1::Sha1;
@@ -20,7 +21,7 @@ use crate::domain::version::{parse_fabric_range, parse_maven_range};
 const MAX_NESTING_DEPTH: usize = 5;
 const MAX_NESTED_JAR_SIZE: u64 = 128 * 1024 * 1024;
 const MAX_METADATA_SIZE: u64 = 16 * 1024 * 1024;
-const JAR_CACHE_VERSION: u32 = 1;
+const JAR_CACHE_VERSION: u32 = 2;
 
 #[derive(Debug)]
 pub enum JarError {
@@ -292,7 +293,6 @@ fn read_own_mods<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     preferred_loader: Option<LoaderKind>,
 ) -> Result<(Vec<ModDescriptor>, Vec<String>), JarError> {
-    let fingerprint = jar_fingerprint(archive);
     let fabric_content = read_entry_text(archive, "fabric.mod.json")?;
     let toml_content = match read_entry_text(archive, "META-INF/neoforge.mods.toml")? {
         Some(content) => Some(content),
@@ -309,8 +309,11 @@ fn read_own_mods<R: Read + Seek>(
         jar_version.as_deref(),
         preferred_loader,
     )?;
-    for descriptor in &mut top {
-        descriptor.fingerprint = fingerprint.clone();
+    if !top.is_empty() {
+        let fingerprint = jar_fingerprint(archive);
+        for descriptor in &mut top {
+            descriptor.fingerprint = fingerprint.clone();
+        }
     }
     let meta_text = read_entry_text(archive, "META-INF/jarjar/metadata.json")?;
     let paths = nested_jar_paths(archive, fabric_content.as_deref(), meta_text.as_deref());
@@ -484,17 +487,22 @@ const VENDORED_PACKAGE_PREFIXES: &[&str] = &[
 ];
 
 const MAX_FINGERPRINT_ENTRIES: usize = 64;
+const MAX_LANG_FILE_SIZE: u64 = 1024 * 1024;
+const MAX_LANG_FILES: usize = 16;
+const MAX_LANG_TOTAL_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Scans central-directory entry names only (no decompression) and collects
-/// signals for overlap heuristics. Sorted and capped for stable output.
-fn jar_fingerprint<R: Read + Seek>(archive: &ZipArchive<R>) -> JarFingerprint {
+/// Scans central-directory entry names for class/recipe/mixin/namespace
+/// signals and reads `assets/<ns>/lang/en_us.json` for translation keys.
+/// Sorted and capped for stable output; unreadable lang files are ignored.
+fn jar_fingerprint<R: Read + Seek>(archive: &mut ZipArchive<R>) -> JarFingerprint {
     let mut packages = BTreeSet::new();
     let mut namespaces = BTreeSet::new();
     let mut recipe_names = BTreeSet::new();
     let mut mixins = BTreeSet::new();
+    let mut lang_paths = Vec::new();
 
-    for name in archive.file_names() {
-        let name = name.trim_start_matches('/');
+    for raw_name in archive.file_names() {
+        let name = raw_name.trim_start_matches('/');
         if let Some(class_path) = name.strip_suffix(".class") {
             let segments: Vec<&str> = class_path.split('/').collect();
             if segments.len() < 2 || name.starts_with("META-INF/") {
@@ -513,9 +521,13 @@ fn jar_fingerprint<R: Read + Seek>(archive: &ZipArchive<R>) -> JarFingerprint {
             continue;
         }
         if let Some(rest) = name.strip_prefix("assets/") {
-            if let Some((ns, _)) = rest.split_once('/') {
+            if let Some((ns, path)) = rest.split_once('/') {
                 if !ns.is_empty() && ns != "minecraft" {
                     namespaces.insert(ns.to_string());
+                    if path == "lang/en_us.json" {
+                        // Keep the archive's exact name for `by_name`.
+                        lang_paths.push(raw_name.to_string());
+                    }
                 }
             }
         } else if let Some(rest) = name.strip_prefix("data/") {
@@ -539,12 +551,60 @@ fn jar_fingerprint<R: Read + Seek>(archive: &ZipArchive<R>) -> JarFingerprint {
         }
     }
 
+    lang_paths.sort();
+    lang_paths.dedup();
+    let mut lang_keys = BTreeSet::new();
+    let mut lang_budget = MAX_LANG_TOTAL_BYTES;
+    for path in lang_paths.into_iter().take(MAX_LANG_FILES) {
+        if lang_keys.len() >= MAX_FINGERPRINT_ENTRIES {
+            break;
+        }
+        let mut keys = read_lang_keys(archive, &path, &mut lang_budget);
+        keys.sort();
+        for key in keys {
+            if lang_keys.len() >= MAX_FINGERPRINT_ENTRIES {
+                break;
+            }
+            lang_keys.insert(key);
+        }
+    }
+
     let cap = |set: BTreeSet<String>| set.into_iter().take(MAX_FINGERPRINT_ENTRIES).collect();
     JarFingerprint {
         packages: cap(packages),
         namespaces: cap(namespaces),
         recipe_names: cap(recipe_names),
         mixins: cap(mixins),
+        lang_keys: cap(lang_keys),
+    }
+}
+
+/// Returns top-level keys of an `en_us.json` lang file; size limit, non-object
+/// JSON and read errors yield no keys without failing the jar.
+fn read_lang_keys<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    path: &str,
+    budget: &mut u64,
+) -> Vec<String> {
+    if *budget == 0 {
+        return Vec::new();
+    }
+    let Ok(entry) = archive.by_name(path) else {
+        return Vec::new();
+    };
+    let size = entry.size();
+    let limit = MAX_LANG_FILE_SIZE.min(*budget);
+    if size > limit {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if entry.take(limit + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > limit {
+        return Vec::new();
+    }
+    *budget = budget.saturating_sub(bytes.len() as u64);
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(map)) => map.keys().cloned().collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -616,32 +676,78 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     #[test]
-    fn fingerprint_collects_packages_recipes_and_mixins() {
+    fn fingerprint_collects_packages_recipes_mixins_and_lang_keys() {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let options =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         let entries = [
-            "com/example/mod/Foo.class",
-            "com/example/mod/client/Bar.class",
-            "net/minecraft/client/Main.class",
-            "data/examplemod/recipe/copper_plate.json",
-            "assets/examplemod/lang/en_us.json",
-            "examplemod.mixins.json",
+            ("com/example/mod/Foo.class", "x"),
+            ("com/example/mod/client/Bar.class", "x"),
+            ("net/minecraft/client/Main.class", "x"),
+            ("data/examplemod/recipe/copper_plate.json", "x"),
+            (
+                "assets/examplemod/lang/en_us.json",
+                r#"{"item.examplemod.zing":"Zing","item.examplemod.copper_plate":"Copper Plate"}"#,
+            ),
+            ("assets/broken/lang/en_us.json", "not json"),
+            ("examplemod.mixins.json", "x"),
         ];
-        for name in entries {
+        for (name, content) in entries {
             writer.start_file(name, options).unwrap();
-            writer.write_all(b"x").unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
         }
         let bytes = writer.finish().unwrap().into_inner();
-        let archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
-        let fingerprint = jar_fingerprint(&archive);
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let fingerprint = jar_fingerprint(&mut archive);
         assert_eq!(
             fingerprint.packages,
             vec!["com/example/mod", "com/example/mod/client"]
         );
-        assert_eq!(fingerprint.namespaces, vec!["examplemod"]);
+        assert_eq!(fingerprint.namespaces, vec!["broken", "examplemod"]);
         assert_eq!(fingerprint.recipe_names, vec!["copper_plate"]);
         assert_eq!(fingerprint.mixins, vec!["examplemod.mixins.json"]);
+        assert_eq!(
+            fingerprint.lang_keys,
+            vec!["item.examplemod.copper_plate", "item.examplemod.zing"]
+        );
+    }
+
+    #[test]
+    fn fingerprint_ignores_invalid_lang_files_and_caps_keys() {
+        let mut archive = {
+            let bytes = test_jar(&[
+                ("/assets/slash/lang/en_us.json", r#"{"item.slash.key":"v"}"#),
+                ("assets/slash2/lang/en_us.json", r#"{"item.slash.key":"v"}"#),
+                ("assets/array/lang/en_us.json", r#"["item.array.key"]"#),
+                (
+                    "assets/big/lang/en_us.json",
+                    &format!(
+                        r#"{{"item.big.key":"{}"}}"#,
+                        "x".repeat(MAX_LANG_FILE_SIZE as usize)
+                    ),
+                ),
+                ("assets/small/lang/en_us.json", r#"{"item.small.key":"v"}"#),
+            ]);
+            ZipArchive::new(Cursor::new(bytes)).unwrap()
+        };
+        let fingerprint = jar_fingerprint(&mut archive);
+        assert_eq!(
+            fingerprint.lang_keys,
+            vec!["item.slash.key", "item.small.key"]
+        );
+
+        let many = {
+            let entries: Vec<String> = (0..70)
+                .map(|index| format!("\"item.key.{index:02}\":\"v\""))
+                .collect();
+            format!("{{{}}}", entries.join(","))
+        };
+        let bytes = test_jar(&[("assets/many/lang/en_us.json", many.as_str())]);
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let fingerprint = jar_fingerprint(&mut archive);
+        assert_eq!(fingerprint.lang_keys.len(), MAX_FINGERPRINT_ENTRIES);
+        assert_eq!(fingerprint.lang_keys[0], "item.key.00");
+        assert_eq!(fingerprint.lang_keys[63], "item.key.63");
     }
 
     fn test_jar(entries: &[(&str, &str)]) -> Vec<u8> {
@@ -659,10 +765,16 @@ mod tests {
     fn caches_jar_metadata_by_content_sha1() {
         let temp = tempfile::tempdir().unwrap();
         let jar_path = temp.path().join("example.jar");
-        let bytes = test_jar(&[(
-            "fabric.mod.json",
-            r#"{"id":"example","name":"Cached Example","version":"1.0.0","depends":{"lib":">=1.2.0"}}"#,
-        )]);
+        let bytes = test_jar(&[
+            (
+                "fabric.mod.json",
+                r#"{"id":"example","name":"Cached Example","version":"1.0.0","depends":{"lib":">=1.2.0"}}"#,
+            ),
+            (
+                "assets/example/lang/en_us.json",
+                r#"{"item.example.lang_key":"Lang Key"}"#,
+            ),
+        ]);
         fs::write(&jar_path, &bytes).unwrap();
         let cache_dir = temp.path().join("cache");
         let cache_path = cache_dir.join("jars").join(format!(
@@ -672,6 +784,10 @@ mod tests {
 
         let first = read_jar(&jar_path, None, Some(&cache_dir)).unwrap();
         assert_eq!(first.top[0].name, "Cached Example");
+        assert_eq!(
+            first.top[0].fingerprint.lang_keys,
+            vec!["item.example.lang_key"]
+        );
         assert_eq!(first.top[0].dependencies[0].range_text, ">=1.2.0");
         assert_eq!(
             first.top[0].dependencies[0].range.matches("1.3.0"),
@@ -682,12 +798,30 @@ mod tests {
             Some(false)
         );
         let cached = fs::read_to_string(&cache_path).unwrap();
-        assert!(cached.contains("cacheVersion"));
+        assert!(cached.contains("\"cacheVersion\":2"));
+        assert!(cached.contains("\"langKeys\":[\"item.example.lang_key\"]"));
 
         // A modified cache entry proves the second call reads the cache.
         fs::write(&cache_path, cached.replace("Cached Example", "From Cache")).unwrap();
         let cached_result = read_jar(&jar_path, None, Some(&cache_dir)).unwrap();
         assert_eq!(cached_result.top[0].name, "From Cache");
+
+        // An old cache (version 1 without langKeys) is ignored and rewritten.
+        let stale = cached
+            .replace("\"cacheVersion\":2", "\"cacheVersion\":1")
+            .replace(",\"langKeys\":[\"item.example.lang_key\"]", "");
+        assert_ne!(stale, cached);
+        assert!(!stale.contains("langKeys"));
+        fs::write(&cache_path, stale).unwrap();
+        let refreshed = read_jar(&jar_path, None, Some(&cache_dir)).unwrap();
+        assert_eq!(refreshed.top[0].name, "Cached Example");
+        assert_eq!(
+            refreshed.top[0].fingerprint.lang_keys,
+            vec!["item.example.lang_key"]
+        );
+        assert!(fs::read_to_string(&cache_path)
+            .unwrap()
+            .contains("\"cacheVersion\":2"));
 
         // A corrupt cache file is ignored and rewritten from the jar.
         fs::write(&cache_path, "broken").unwrap();

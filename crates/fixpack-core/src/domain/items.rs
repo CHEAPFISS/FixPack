@@ -105,6 +105,7 @@ pub struct ModRef {
 pub enum OverlapConfidence {
     High,
     Medium,
+    Low,
 }
 
 /// Mods that appear to offer the same feature according to the rule catalog.
@@ -121,14 +122,17 @@ pub struct FunctionalOverlap {
 }
 
 /// Pair of mods with similar index signatures (tags, item names, recipe shapes).
+/// `medium` needs one signal above the strong threshold; `low` needs at least
+/// two signals above the weak thresholds with enough combined score.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexSimilarity {
     pub mods: Vec<ModRef>,
     pub confidence: OverlapConfidence,
-    /// Weighted Jaccard score of the strongest matching signal, rounded to 0.01.
+    /// Medium: weighted Jaccard of the strongest strong signal.
+    /// Low: sum of weak signal scores, capped below 1. Rounded to 0.01.
     pub score: f32,
-    /// Only signals that passed their threshold are filled.
+    /// Only signals that passed their threshold (strong for medium, weak for low) are filled.
     pub shared_tags: Vec<String>,
     pub shared_item_tokens: Vec<String>,
     pub shared_recipe_tokens: Vec<String>,
@@ -633,19 +637,56 @@ fn normalize_name(name: &str) -> String {
         .to_lowercase()
 }
 
-/// A signal counts only if enough tokens are shared and its weighted Jaccard
-/// reaches `MIN_SIGNAL_SCORE`. A pair needs at least one passing signal.
+/// Strong signal: enough shared tokens and weighted Jaccard >= 0.30.
+/// One strong signal is enough for a `medium` pair (previous behaviour).
 const MIN_SHARED_TAGS: usize = 2;
 const MIN_SHARED_ITEM_TOKENS: usize = 3;
 const MIN_SHARED_RECIPE_TOKENS: usize = 3;
 const MIN_SIGNAL_SCORE: f32 = 0.30;
+/// Weak signal: lowered token and score thresholds. A single weak signal is
+/// discarded; at least `MIN_WEAK_SIGNALS` weak signals with total score
+/// >= `MIN_WEAK_COMBINED_SCORE` produce a `low` pair.
+const MIN_WEAK_SHARED_TAGS: usize = 1;
+const MIN_WEAK_SHARED_ITEM_TOKENS: usize = 2;
+const MIN_WEAK_SHARED_RECIPE_TOKENS: usize = 2;
+const MIN_WEAK_SIGNAL_SCORE: f32 = 0.15;
+const MIN_WEAK_SIGNALS: usize = 2;
+const MIN_WEAK_COMBINED_SCORE: f32 = 0.30;
+const MAX_WEAK_COMBINED_SCORE: f32 = 0.99;
 const MAX_INDEX_SIMILARITIES: usize = 50;
+
+struct SignalEvaluation {
+    score: f32,
+    shared: Vec<String>,
+    strong: bool,
+    weak: bool,
+}
+
+fn evaluate_signal(
+    score: f32,
+    shared: Vec<String>,
+    min_tokens: usize,
+    min_weak_tokens: usize,
+) -> SignalEvaluation {
+    SignalEvaluation {
+        score,
+        strong: shared.len() >= min_tokens && score >= MIN_SIGNAL_SCORE,
+        weak: shared.len() >= min_weak_tokens && score >= MIN_WEAK_SIGNAL_SCORE,
+        shared,
+    }
+}
 
 #[derive(Default)]
 struct ModSignature {
     tags: BTreeSet<String>,
     item_tokens: BTreeSet<String>,
     recipe_tokens: BTreeSet<String>,
+}
+
+impl ModSignature {
+    fn is_empty(&self) -> bool {
+        self.tags.is_empty() && self.item_tokens.is_empty() && self.recipe_tokens.is_empty()
+    }
 }
 
 struct SignalWeights {
@@ -745,6 +786,9 @@ fn find_index_similarities(
         for right in (left + 1)..entries.len() {
             let left_sig = &entries[left].1;
             let right_sig = &entries[right].1;
+            if left_sig.is_empty() || right_sig.is_empty() {
+                continue;
+            }
 
             let (tag_score, shared_tags) =
                 weighted_jaccard(&left_sig.tags, &right_sig.tags, &tag_weights, left, right);
@@ -763,53 +807,96 @@ fn find_index_similarities(
                 right,
             );
 
-            let tag_ok = shared_tags.len() >= MIN_SHARED_TAGS && tag_score >= MIN_SIGNAL_SCORE;
-            let item_ok = shared_item_tokens.len() >= MIN_SHARED_ITEM_TOKENS
-                && item_score >= MIN_SIGNAL_SCORE;
-            let recipe_ok = shared_recipe_tokens.len() >= MIN_SHARED_RECIPE_TOKENS
-                && recipe_score >= MIN_SIGNAL_SCORE;
-            if !tag_ok && !item_ok && !recipe_ok {
-                continue;
-            }
+            let signals = [
+                evaluate_signal(
+                    tag_score,
+                    shared_tags,
+                    MIN_SHARED_TAGS,
+                    MIN_WEAK_SHARED_TAGS,
+                ),
+                evaluate_signal(
+                    item_score,
+                    shared_item_tokens,
+                    MIN_SHARED_ITEM_TOKENS,
+                    MIN_WEAK_SHARED_ITEM_TOKENS,
+                ),
+                evaluate_signal(
+                    recipe_score,
+                    shared_recipe_tokens,
+                    MIN_SHARED_RECIPE_TOKENS,
+                    MIN_WEAK_SHARED_RECIPE_TOKENS,
+                ),
+            ];
+            let strong: Vec<usize> = signals
+                .iter()
+                .enumerate()
+                .filter(|(_, signal)| signal.strong)
+                .map(|(index, _)| index)
+                .collect();
+            let (confidence, score, selected) = if !strong.is_empty() {
+                let score = strong
+                    .iter()
+                    .map(|&index| signals[index].score)
+                    .fold(0.0f32, f32::max);
+                (OverlapConfidence::Medium, score, strong)
+            } else {
+                let weak: Vec<usize> = signals
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, signal)| signal.weak)
+                    .map(|(index, _)| index)
+                    .collect();
+                let combined: f32 = weak.iter().map(|&index| signals[index].score).sum();
+                if weak.len() < MIN_WEAK_SIGNALS || combined < MIN_WEAK_COMBINED_SCORE {
+                    continue;
+                }
+                (
+                    OverlapConfidence::Low,
+                    combined.min(MAX_WEAK_COMBINED_SCORE),
+                    weak,
+                )
+            };
 
             let mut reasons = Vec::new();
-            if tag_ok {
-                reasons.push(format!("общие теги: {}", sample_tokens(&shared_tags, 3)));
+            for &index in &selected {
+                match index {
+                    0 => reasons.push(format!(
+                        "общие теги: {}",
+                        sample_tokens(&signals[0].shared, 3)
+                    )),
+                    1 => reasons.push(format!(
+                        "общие токены предметов: {}",
+                        sample_tokens(&signals[1].shared, 3)
+                    )),
+                    _ => reasons.push(format!(
+                        "общие шаблоны рецептов: {}",
+                        sample_tokens(&signals[2].shared, 3)
+                    )),
+                }
             }
-            if item_ok {
-                reasons.push(format!(
-                    "общие токены предметов: {}",
-                    sample_tokens(&shared_item_tokens, 3)
-                ));
-            }
-            if recipe_ok {
-                reasons.push(format!(
-                    "общие шаблоны рецептов: {}",
-                    sample_tokens(&shared_recipe_tokens, 3)
-                ));
-            }
-            let score = [tag_score, item_score, recipe_score]
-                .into_iter()
-                .fold(0.0f32, f32::max);
+            let shared = |index: usize| -> Vec<String> {
+                if selected.contains(&index) {
+                    signals[index].shared.clone()
+                } else {
+                    Vec::new()
+                }
+            };
             let score = (score * 100.0).round() / 100.0;
             let left_node = entries[left].0;
             let right_node = entries[right].0;
+            let prefix = if confidence == OverlapConfidence::Low {
+                "слабое пересечение по данным индекса"
+            } else {
+                "пересечение по данным индекса"
+            };
             similarities.push(IndexSimilarity {
                 mods: vec![mod_ref(left_node), mod_ref(right_node)],
-                confidence: OverlapConfidence::Medium,
+                confidence,
                 score,
-                shared_tags: if tag_ok { shared_tags } else { Vec::new() },
-                shared_item_tokens: if item_ok {
-                    shared_item_tokens
-                } else {
-                    Vec::new()
-                },
-                shared_recipe_tokens: if recipe_ok {
-                    shared_recipe_tokens
-                } else {
-                    Vec::new()
-                },
-                reason: format!("пересечение по данным индекса: {}", reasons.join("; ")),
+                shared_tags: shared(0),
+                shared_item_tokens: shared(1),
+                shared_recipe_tokens: shared(2),
+                reason: format!("{prefix}: {}", reasons.join("; ")),
                 ai: None,
             });
         }
@@ -979,9 +1066,21 @@ fn find_functional_overlaps(mods: &[ModNode]) -> Vec<FunctionalOverlap> {
 }
 
 const MAX_JAR_OVERLAPS: usize = 50;
+/// Minimum shared lang keys for the lang signal to count on its own.
+const MIN_SHARED_LANG_KEYS: usize = 2;
+
+/// Strength weights used only to rank jar pairs before the `MAX_JAR_OVERLAPS`
+/// cut: packages and mixins are the strongest evidence, lang keys the weakest.
+const JAR_WEIGHT_PACKAGE: f32 = 2.0;
+const JAR_WEIGHT_MIXIN: f32 = 2.0;
+const JAR_WEIGHT_NAMESPACE: f32 = 1.0;
+const JAR_WEIGHT_RECIPE: f32 = 1.0;
+const JAR_WEIGHT_LANG_KEY: f32 = 0.25;
 
 /// Pairwise jar fingerprint overlaps: mods whose archives share class packages
-/// plus resource/recipe/mixin names. Independent of the index; medium confidence.
+/// plus resource/recipe/mixin/lang signals. Independent of the index.
+/// Strong matches (two packages, or one package plus resources/mixins/recipes)
+/// stay `medium`; at least two weak signals produce `low`.
 fn find_jar_overlaps(mods: &[ModNode]) -> Vec<FunctionalOverlap> {
     let mut unique: Vec<&ModNode> = Vec::new();
     let mut seen = HashSet::new();
@@ -990,7 +1089,7 @@ fn find_jar_overlaps(mods: &[ModNode]) -> Vec<FunctionalOverlap> {
             unique.push(node);
         }
     }
-    let mut overlaps = Vec::new();
+    let mut overlaps: Vec<(f32, FunctionalOverlap)> = Vec::new();
     for (index, left) in unique.iter().enumerate() {
         for right in &unique[index + 1..] {
             let shared_packages = shared(&left.fingerprint.packages, &right.fingerprint.packages);
@@ -1001,15 +1100,32 @@ fn find_jar_overlaps(mods: &[ModNode]) -> Vec<FunctionalOverlap> {
             let shared_mixins = shared(&left.fingerprint.mixins, &right.fingerprint.mixins);
             let shared_namespaces =
                 shared(&left.fingerprint.namespaces, &right.fingerprint.namespaces);
+            let shared_lang_keys =
+                shared(&left.fingerprint.lang_keys, &right.fingerprint.lang_keys);
             let packages = shared_packages.len();
-            let related = packages >= 2
-                || (packages >= 1
-                    && (shared_recipes.len() >= 2
-                        || !shared_mixins.is_empty()
-                        || !shared_namespaces.is_empty()));
-            if !related {
+            let recipes = shared_recipes.len();
+            let mixins = shared_mixins.len();
+            let namespaces = shared_namespaces.len();
+            let lang_keys = shared_lang_keys.len();
+            let strong = packages >= 2
+                || (packages >= 1 && (recipes >= 2 || mixins >= 1 || namespaces >= 1));
+            let weak_signals = usize::from(packages >= 1)
+                + usize::from(recipes >= 1)
+                + usize::from(mixins >= 1)
+                + usize::from(namespaces >= 1)
+                + usize::from(lang_keys >= MIN_SHARED_LANG_KEYS);
+            let confidence = if strong {
+                OverlapConfidence::Medium
+            } else if weak_signals >= 2 {
+                OverlapConfidence::Low
+            } else {
                 continue;
-            }
+            };
+            let strength = JAR_WEIGHT_PACKAGE * packages.min(4) as f32
+                + JAR_WEIGHT_MIXIN * mixins.min(2) as f32
+                + JAR_WEIGHT_NAMESPACE * namespaces.min(2) as f32
+                + JAR_WEIGHT_RECIPE * recipes.min(4) as f32
+                + JAR_WEIGHT_LANG_KEY * lang_keys.min(8) as f32;
             let mut parts = Vec::new();
             if packages > 0 {
                 parts.push(format!(
@@ -1017,22 +1133,28 @@ fn find_jar_overlaps(mods: &[ModNode]) -> Vec<FunctionalOverlap> {
                     sample_tokens(&shared_packages, 3)
                 ));
             }
-            if !shared_recipes.is_empty() {
+            if recipes > 0 {
                 parts.push(format!(
                     "общие имена рецептов: {}",
                     sample_tokens(&shared_recipes, 3)
                 ));
             }
-            if !shared_mixins.is_empty() {
+            if mixins > 0 {
                 parts.push(format!(
                     "общие mixin-конфиги: {}",
                     sample_tokens(&shared_mixins, 3)
                 ));
             }
-            if !shared_namespaces.is_empty() {
+            if namespaces > 0 {
                 parts.push(format!(
                     "общие пространства ресурсов: {}",
                     sample_tokens(&shared_namespaces, 3)
+                ));
+            }
+            if lang_keys >= MIN_SHARED_LANG_KEYS {
+                parts.push(format!(
+                    "общие lang-ключи: {}",
+                    sample_tokens(&shared_lang_keys, 3)
                 ));
             }
             let (first, second) = if left.mod_id <= right.mod_id {
@@ -1040,19 +1162,44 @@ fn find_jar_overlaps(mods: &[ModNode]) -> Vec<FunctionalOverlap> {
             } else {
                 (right, left)
             };
-            overlaps.push(FunctionalOverlap {
-                category: format!("jar:{}:{}", first.mod_id, second.mod_id),
-                label: format!("Похожие jar: {} и {}", left.name, right.name),
-                confidence: OverlapConfidence::Medium,
-                mods: vec![mod_ref(first), mod_ref(second)],
-                reason: format!("совпадение по содержимому jar ({})", parts.join("; ")),
-                ai: None,
-            });
+            let prefix = if confidence == OverlapConfidence::Low {
+                "слабое совпадение по содержимому jar"
+            } else {
+                "совпадение по содержимому jar"
+            };
+            overlaps.push((
+                strength,
+                FunctionalOverlap {
+                    category: format!("jar:{}:{}", first.mod_id, second.mod_id),
+                    label: format!("Похожие jar: {} и {}", left.name, right.name),
+                    confidence,
+                    mods: vec![mod_ref(first), mod_ref(second)],
+                    reason: format!("{prefix} ({})", parts.join("; ")),
+                    ai: None,
+                },
+            ));
         }
     }
-    overlaps.sort_by(|a, b| a.category.cmp(&b.category));
+    overlaps.sort_by(|(left_strength, left), (right_strength, right)| {
+        confidence_rank(right.confidence)
+            .cmp(&confidence_rank(left.confidence))
+            .then_with(|| {
+                right_strength
+                    .partial_cmp(left_strength)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| left.category.cmp(&right.category))
+    });
     overlaps.truncate(MAX_JAR_OVERLAPS);
-    overlaps
+    overlaps.into_iter().map(|(_, overlap)| overlap).collect()
+}
+
+fn confidence_rank(confidence: OverlapConfidence) -> u8 {
+    match confidence {
+        OverlapConfidence::High => 3,
+        OverlapConfidence::Medium => 2,
+        OverlapConfidence::Low => 1,
+    }
 }
 
 fn shared(left: &[String], right: &[String]) -> Vec<String> {
@@ -1216,7 +1363,66 @@ mod tests {
             .collect();
         assert_eq!(jar.len(), 1);
         assert_eq!(jar[0].category, "jar:alpha:beta");
+        assert_eq!(jar[0].confidence, OverlapConfidence::Medium);
         assert!(jar[0].reason.contains("com/example"));
+    }
+
+    #[test]
+    fn jar_overlaps_low_needs_two_weak_signals_and_reports_lang_keys() {
+        let mut alpha = node("alpha", "Alpha", None);
+        alpha.fingerprint.recipe_names = vec!["copper_plate".into()];
+        alpha.fingerprint.lang_keys = vec!["item.alpha.plate".into(), "item.alpha.ore".into()];
+        let mut beta = node("beta", "Beta", None);
+        beta.fingerprint.recipe_names = vec!["copper_plate".into()];
+        beta.fingerprint.lang_keys = vec!["item.alpha.plate".into(), "item.alpha.ore".into()];
+        let mut gamma = node("gamma", "Gamma", None);
+        gamma.fingerprint.lang_keys = vec!["item.alpha.plate".into(), "item.alpha.ore".into()];
+        let overlaps = find_functional_overlaps(&[alpha, beta, gamma]);
+        let jar: Vec<_> = overlaps
+            .iter()
+            .filter(|overlap| overlap.category.starts_with("jar:"))
+            .collect();
+        assert_eq!(jar.len(), 1, "{jar:?}");
+        assert_eq!(jar[0].category, "jar:alpha:beta");
+        assert_eq!(jar[0].confidence, OverlapConfidence::Low);
+        assert!(jar[0].reason.contains("lang-ключи"), "{}", jar[0].reason);
+        assert!(jar[0].reason.contains("item.alpha.plate"));
+    }
+
+    #[test]
+    fn index_similarities_low_need_two_weak_signals() {
+        let mods = vec![
+            node("alpha", "Alpha", None),
+            node("beta", "Beta", None),
+            node("gamma", "Gamma", None),
+        ];
+        let items = vec![
+            item("alpha:copper_gear", "Copper Gear", "alpha", &["c:gears"]),
+            item("beta:copper_gear", "Copper Gear", "beta", &["c:gears"]),
+            item("gamma:bread", "Bread", "gamma", &["c:foods"]),
+        ];
+        let similarities = find_index_similarities(&items, &[], &mods);
+        assert_eq!(similarities.len(), 1, "{similarities:?}");
+        assert_eq!(similarities[0].confidence, OverlapConfidence::Low);
+        assert_eq!(similarities[0].shared_tags, vec!["c:gears"]);
+        assert!(!similarities[0].shared_item_tokens.is_empty());
+        assert!(similarities[0].reason.contains("слабое пересечение"));
+    }
+
+    #[test]
+    fn index_similarities_skip_single_weak_signal() {
+        let mods = vec![
+            node("alpha", "Alpha", None),
+            node("beta", "Beta", None),
+            node("gamma", "Gamma", None),
+        ];
+        let items = vec![
+            item("alpha:a", "Alpha Thing", "alpha", &["c:gears"]),
+            item("beta:b", "Beta Thing", "beta", &["c:gears"]),
+            item("gamma:c", "Bread", "gamma", &["c:foods"]),
+        ];
+        let similarities = find_index_similarities(&items, &[], &mods);
+        assert!(similarities.is_empty(), "{similarities:?}");
     }
 
     #[test]
