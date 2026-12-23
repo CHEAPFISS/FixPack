@@ -4,7 +4,13 @@ import {
   loaderLabels,
   overlapConfidenceLabels,
 } from "./format";
-import type { PackAnalysis } from "./types";
+import type { OverlapConfidence, PackAnalysis } from "./types";
+
+const confidenceOrder: Record<OverlapConfidence, number> = {
+  high: 0,
+  medium: 1,
+  low: 2,
+};
 
 export interface Report {
   markdown: string;
@@ -54,7 +60,13 @@ export function buildReport(analysis: PackAnalysis): Report {
   if (items.functionalOverlaps.length === 0) {
     lines.push("Явных пересечений функционала не найдено.");
   } else {
-    for (const overlap of items.functionalOverlaps) {
+    const overlaps = [...items.functionalOverlaps].sort(
+      (a, b) =>
+        confidenceOrder[a.confidence] - confidenceOrder[b.confidence] ||
+        a.label.localeCompare(b.label, "ru") ||
+        a.category.localeCompare(b.category),
+    );
+    for (const overlap of overlaps) {
       const confidence = overlapConfidenceLabels[overlap.confidence] ?? overlap.confidence;
       const modNames = overlap.mods.map((mod) => `${mod.name} (\`${mod.modId}\`)`).join(", ");
       const ai = overlap.ai
@@ -72,7 +84,13 @@ export function buildReport(analysis: PackAnalysis): Report {
   } else if (items.indexSimilarities.length === 0) {
     lines.push("Пересечений по данным индекса не найдено.");
   } else {
-    for (const similarity of items.indexSimilarities.slice(0, MAX_REPORT_GROUPS)) {
+    const similarities = [...items.indexSimilarities].sort(
+      (a, b) =>
+        confidenceOrder[a.confidence] - confidenceOrder[b.confidence] ||
+        b.score - a.score ||
+        a.mods[0].modId.localeCompare(b.mods[0].modId),
+    );
+    for (const similarity of similarities.slice(0, MAX_REPORT_GROUPS)) {
       const confidence = overlapConfidenceLabels[similarity.confidence] ?? similarity.confidence;
       const modNames = similarity.mods
         .map((mod) => `${mod.name} (\`${mod.modId}\`)`)
@@ -102,8 +120,10 @@ export function buildReport(analysis: PackAnalysis): Report {
       const modNames = suggested.mods
         .map((mod) => `${mod.name} (\`${mod.modId}\`)`)
         .join(", ");
+      const confidence =
+        overlapConfidenceLabels[suggested.confidence] ?? suggested.confidence;
       lines.push(
-        `- [${verdictLabel(suggested.verdict, "ai")}] ${modNames} — ${suggested.reason || "без обоснования"}`,
+        `- [${verdictLabel(suggested.verdict, "ai")}, ${confidence}] ${modNames} — ${suggested.reason || "без обоснования"}`,
       );
     }
     if (items.suggestedOverlaps.length > MAX_REPORT_GROUPS) {

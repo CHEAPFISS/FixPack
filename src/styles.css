@@ -1202,6 +1202,11 @@ button {
   color: #fde68a;
 }
 
+.confidence-low {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+}
+
 /* MCP panel */
 .mcp-panel {
   margin: 12px 18px 0;

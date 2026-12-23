@@ -134,7 +134,7 @@ export interface ModRef {
   name: string;
 }
 
-export type OverlapConfidence = "high" | "medium";
+export type OverlapConfidence = "high" | "medium" | "low";
 
 export type ReviewVerdict = "same_function" | "different" | "compatible_addition";
 

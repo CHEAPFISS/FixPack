@@ -312,7 +312,8 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
         json!({
             "candidateId": "index:beta:alpha",
             "verdict": "same_function",
-            "reason": "оба добавляют медь"
+            "reason": "оба добавляют медь",
+            "confidence": "low"
         }),
     ));
 
@@ -334,6 +335,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert!(changed["indexSimilarities"].as_array().unwrap().is_empty());
     let stored_content = fs::read_to_string(&stored).unwrap();
     assert!(stored_content.contains("\"candidateId\": \"index:alpha:beta\""));
+    assert!(stored_content.contains("\"confidence\": \"low\""));
     let index_only = tool_json(&call_tool(
         &mut server,
         13,

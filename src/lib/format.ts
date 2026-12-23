@@ -53,6 +53,7 @@ export const modStatusLabels: Record<ModStatus, string> = {
 export const overlapConfidenceLabels: Record<string, string> = {
   high: "Высокая",
   medium: "Средняя",
+  low: "Низкая",
 };
 
 /** Russian plural form for `count`: pick one/few/many according to the last digits. */

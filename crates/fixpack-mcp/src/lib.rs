@@ -759,7 +759,7 @@ fn parse_confidence(value: Option<String>) -> Result<Option<OverlapConfidence>, 
     };
     serde_json::from_value::<OverlapConfidence>(Value::String(value.clone()))
         .map(Some)
-        .map_err(|_| format!("Неизвестная уверенность «{value}». Допустимые: high, medium"))
+        .map_err(|_| format!("Неизвестная уверенность «{value}». Допустимые: high, medium, low"))
 }
 
 fn tool_definitions() -> Vec<Value> {
@@ -855,7 +855,7 @@ fn tool_definitions() -> Vec<Value> {
                     },
                     "confidence": {
                         "type": "string",
-                        "enum": ["high", "medium"],
+                        "enum": ["high", "medium", "low"],
                         "description": "Необязательная уверенность"
                     },
                     "category": {
@@ -902,7 +902,7 @@ fn tool_definitions() -> Vec<Value> {
                     },
                     "confidence": {
                         "type": "string",
-                        "enum": ["high", "medium"]
+                        "enum": ["high", "medium", "low"]
                     },
                     "category": {
                         "type": "string"

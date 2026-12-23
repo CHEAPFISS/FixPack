@@ -28,6 +28,7 @@ const FILTERS: Array<{ id: ConfidenceFilter; label: string }> = [
   { id: "all", label: "Все" },
   { id: "high", label: "Высокая" },
   { id: "medium", label: "Средняя" },
+  { id: "low", label: "Низкая" },
 ];
 
 const VERDICT_LABELS: Record<ReviewVerdict, string> = {
@@ -269,9 +270,7 @@ export function OverlapsTab({
                       </div>
                     </div>
                     <div className="overlap-badges">
-                      <span className="chip confidence-medium">
-                        {verdictLabel(item.verdict, "ai")}
-                      </span>
+                      <span className="chip">{verdictLabel(item.verdict, "ai")}</span>
                       <span className={`chip confidence-${item.confidence}`}>
                         {overlapConfidenceLabels[item.confidence] ?? item.confidence}
                       </span>
@@ -300,7 +299,9 @@ export function OverlapsTab({
               <h3 className="overlap-section-title">Пересечения по данным индекса</h3>
               <p className="muted overlap-section-note">
                 Пары модов с похожими тегами, названиями предметов или шаблонами рецептов.
-                Это эвристика по снимку индекса, а не ошибка сборки.
+                Сильное совпадение одного сигнала — средняя уверенность, пересечение двух и
+                более слабых сигналов — низкая. Это эвристика по снимку индекса, а не ошибка
+                сборки.
               </p>
               {filteredSimilarities.map((similarity) => {
                 const candidateId = similarityCandidateId(similarity);
@@ -317,7 +318,7 @@ export function OverlapsTab({
                         </div>
                       </div>
                       <div className="overlap-badges">
-                        <span className="chip confidence-medium">
+                        <span className="chip">
                           Сходство {Math.round(similarity.score * 100)}%
                         </span>
                         <span className={`chip confidence-${similarity.confidence}`}>
