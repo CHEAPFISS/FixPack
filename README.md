@@ -102,7 +102,7 @@ src/                         # React-фронтенд
   components/                # Welcome, PackHeader, ModGraph, ModNodeView, ModsTab,
                              # ModDetails, ItemsTab, OverlapsTab, McpPanel, IssuesTab
   App.tsx, styles.css
-tools/fixpack-export/        # NeoForge-мод /fixpack export (1.20.1 и 1.21.1) + README
+tools/fixpack-export/        # Gradle-проект: common + NeoForge-мод /fixpack export (1.20.1, 1.21.1)
 docs/
   ARCHITECTURE.md            # слои, поток данных, точки расширения
   PLAN.md                    # план этапов и статус MVP 1
@@ -116,7 +116,8 @@ docs/
 ## Быстрый старт
 
 Нужны Rust, Node.js с pnpm, системные зависимости Tauri 2 и глобально установленный CLI
-`cargo tauri`. Для export-мода дополнительно нужны JDK/Gradle (см. ниже).
+`cargo tauri`. Для export-мода дополнительно нужны JDK 17 и 21 (Gradle wrapper уже в
+репозитории, первая сборка требует сети; см. ниже).
 
 ```bash
 pnpm install              # зависимости фронтенда
@@ -137,13 +138,15 @@ cargo fmt --all -- --check
 
 ## Export-мод и индекс предметов
 
-Исходники мода лежат в `tools/fixpack-export/`: два независимых Gradle-проекта для
-NeoForge 1.20.1 (JDK 17) и NeoForge 1.21.1 (JDK 21). Нужны JDK и Gradle 8.x:
+Исходники мода лежат в `tools/fixpack-export/`: корневой Gradle-проект с общим модулем
+`common/` и подпроектами `neoforge-1.20.1/` (JDK 17) и `neoforge-1.21.1/` (JDK 21).
+В репозитории есть Gradle wrapper, первая сборка требует сети:
 
 ```bash
-cd tools/fixpack-export/neoforge-1.21.1
-gradle build
-# jar: build/libs/fixpack_export-0.1.0.jar
+cd tools/fixpack-export
+./gradlew build
+# jar-файлы: neoforge-1.21.1/build/libs/fixpack_export-0.1.0.jar
+#            neoforge-1.20.1/build/libs/fixpack_export-0.1.0.jar
 ```
 
 Скопируйте jar в папку `mods` сборки, запустите игру и выполните команду `/fixpack export`
@@ -184,9 +187,10 @@ gradle build
   ключ — SHA-1 файла + предпочитаемый загрузчик, `cacheVersion: 2`). Ошибки кэша и битые
   файлы кэша игнорируются, нечитаемые/неопознанные jar не кэшируются; кэша самих скачанных
   jar по sha1 нет.
-- Export-мод — исходники NeoForge 1.20.1/1.21.1 без Gradle wrapper и CI; сборка требует сети
-  и JDK. Динамические рецепты, предметы, созданные в рантайме, и NBT-варианты в индекс не
-  попадают.
+- Export-мод NeoForge 1.20.1/1.21.1 собирается через Gradle wrapper (и CI-джобу `export-mod`),
+  первая сборка требует сети и JDK 17/21. Экспорт асинхронный: снимок реестров снимается на
+  серверном потоке, сериализация и атомарная запись идут в фоновом worker-потоке.
+  Динамические рецепты, предметы, созданные в рантайме, и NBT-варианты в индекс не попадают.
 - Версия Minecraft/загрузчика берётся только из `mmc-pack.json`; для обычной папки с модами
   загрузчик считается неизвестным. Forge (`net.minecraftforge`) пока не маппится в NeoForge,
   Quilt и мультизагрузочные jar не поддерживаются.

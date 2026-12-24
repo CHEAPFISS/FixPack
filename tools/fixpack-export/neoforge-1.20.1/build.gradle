@@ -1,15 +1,25 @@
 plugins {
     id 'java'
-    id 'net.neoforged.moddev' version '2.0.78'
+    id 'net.neoforged.moddev.legacyforge'
 }
 
 group = 'dev.fixpack'
 version = '0.1.0'
 
+base {
+    archivesName = 'fixpack_export'
+}
+
 java.toolchain.languageVersion = JavaLanguageVersion.of(17)
 
-neoForge {
-    version = '47.1.106'
+dependencies {
+    implementation project(':common')
+}
+
+legacyForge {
+    enable {
+        neoForgeVersion = '1.20.1-47.1.106'
+    }
 
     runs {
         client {
@@ -25,4 +35,8 @@ neoForge {
             sourceSet sourceSets.main
         }
     }
+}
+
+tasks.named('jar') {
+    from project(':common').sourceSets.main.output
 }

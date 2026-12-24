@@ -9,7 +9,7 @@ displayName = "FixPack Export"
 description = "Exports items, recipes and tags into fixpack-index.json for the FixPack app."
 
 [[dependencies.fixpack_export]]
-modId = "neoforge"
+modId = "forge"
 type = "required"
 versionRange = "[47,)"
 ordering = "NONE"
