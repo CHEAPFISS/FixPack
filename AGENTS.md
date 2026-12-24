@@ -62,7 +62,7 @@ src/                       # React-фронтенд
   components/              # Welcome, PackHeader, ModGraph, ModNodeView, ModsTab,
                            # ModDetails, ItemsTab, OverlapsTab, McpPanel, IssuesTab
   App.tsx, styles.css
-tools/fixpack-export/      # NeoForge-мод /fixpack export (1.20.1 и 1.21.1) + README
+tools/fixpack-export/      # Gradle multi-project: common + NeoForge-мод /fixpack export (1.20.1, 1.21.1) + README
 docs/                      # PLAN.md, INDEX_FORMAT.md, OVERLAP_REVIEW_FORMAT.md, MCP.md, ARCHITECTURE.md
 ```
 
@@ -100,6 +100,7 @@ cargo check -p fixpack    # компиляция Tauri-оболочки
 cargo check -p fixpack-mcp
 cargo fmt --all -- --check
 cargo tauri build         # сборка бандла
+cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, первая сборка с сетью
 ```
 
 Перед завершением правок: `pnpm build` (если менялся фронтенд) и
@@ -143,10 +144,13 @@ cargo tauri build         # сборка бандла
   21.0.166 и Fabric-предикаты (`>=`, `<`, `^`, `~`, `x`-wildcard, `||`, `!=`).
 - Анализ: missing dependency, version mismatch, declared incompatible/discouraged,
   duplicate modId, loader mismatch, неопознанные/нечитаемые jar.
-- Индекс предметов/рецептов: export-мод (`tools/fixpack-export/`, команда `/fixpack export`)
-  пишет `fixpack-index.json`; приложение находит его в инстансе или берёт выбранный
-  пользователем файл, показывает вкладку «Предметы» (поиск по id/названию/тегам, фильтр
-  по моду, карточка с тегами и рецептами «как получить»/«где используется»). Разобранный
+- Индекс предметов/рецептов: export-мод (`tools/fixpack-export/`, Gradle multi-project
+  `common` + NeoForge 1.20.1/1.21.1, wrapper, CI-джоба `export-mod`, команда
+  `/fixpack export`) пишет `fixpack-index.json` (снимок данных на серверном потоке,
+  сериализация и атомарная запись в фоновом worker-потоке); приложение находит его в
+  инстансе или берёт выбранный пользователем файл, показывает вкладку «Предметы» (поиск
+  по id/названию/тегам, фильтр по моду, карточка с тегами и рецептами «как получить»/«где
+  используется»). Разобранный
   индекс кэшируется по SHA-1 содержимого (`adapters/index.rs`, `LoadOptions.cache_dir`;
   Tauri передаёт `<app-cache>/fixpack`, кэш индекса — `index/<sha1>.json`), а метаданные
   jar с вложенными модами — в `jars/<sha1>-<loader>.json` (`adapters/jar.rs`). Без индекса
@@ -189,8 +193,10 @@ cargo tauri build         # сборка бандла
   и для метаданных jar с вложенными модами (`<app-cache>/fixpack/jars/<sha1>-<loader>.json`,
   `cacheVersion: 2` (v1 без lang-ключей пересчитывается), ключ включает предпочитаемый загрузчик; нечитаемые/неопознанные jar
   не кэшируются, ошибки кэша игнорируются). Кэша самих скачанных jar по sha1 нет.
-- Export-мод — исходники без CI-сборки и Gradle wrapper в репозитории; проверен на уровне
-  контракта формата (`docs/INDEX_FORMAT.md`), сборка Gradle требует сети и JDK 17/21.
+- Export-мод собирается через Gradle wrapper (`./gradlew build` из `tools/fixpack-export/`)
+  и CI-джобу `export-mod` (JDK 17/21, артефакты jar); первая сборка требует сети.
+  Проверка в игре на 1.20.1/1.21.1 выполняется вручную; формат и ограничения —
+  `docs/INDEX_FORMAT.md`.
 - Версия загрузчика/игры берётся только из `mmc-pack.json`; для обычной папки с модами
   загрузчик считается неизвестным, проверки лоадера/MC не выполняются.
 - Forge (`net.minecraftforge`) в `mmc-pack.json` пока не маппится в NeoForge.

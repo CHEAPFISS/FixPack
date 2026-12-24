@@ -48,3 +48,33 @@ jobs:
       - run: bash scripts/stage-mcp-sidecar.sh debug
       - run: cargo check -p fixpack
       - run: cargo test -p fixpack
+
+  export-mod:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: neoforge-1.20.1
+            java-versions: |
+              17
+              21
+            gradle-args: -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64
+          - project: neoforge-1.21.1
+            java-versions: |
+              21
+            gradle-args: ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java-versions }}
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew :${{ matrix.project }}:build --no-daemon ${{ matrix.gradle-args }}
+        working-directory: tools/fixpack-export
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixpack-export-${{ matrix.project }}
+          path: tools/fixpack-export/${{ matrix.project }}/build/libs/*.jar
+          if-no-files-found: error
