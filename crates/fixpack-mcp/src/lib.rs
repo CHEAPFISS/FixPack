@@ -8,7 +8,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -20,12 +20,13 @@ use fixpack_core::domain::overlap_review::{
     find_verdict, index_candidate_id, rule_candidate_id, ReviewVerdict, VerdictSource,
 };
 use fixpack_core::{
-    clear_ai_verdict_with_options, load_and_analyze_with_options,
+    analysis_input_fingerprint, clear_ai_verdict_with_options, load_and_analyze_with_options,
     remove_ai_suggested_pair_with_options, save_ai_suggested_pair_with_options,
     save_ai_verdict_with_options, LoadOptions,
 };
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 const MAX_HTTP_BODY: usize = 4 * 1024 * 1024;
 const MAX_HTTP_HEADER_LINE: usize = 16 * 1024;
 const MAX_HTTP_HEADER_TOTAL: usize = 64 * 1024;
@@ -36,57 +37,83 @@ const INSTRUCTIONS: &str = "FixPack MCP server. Откройте сборку ч
 struct PackContext {
     path: PathBuf,
     index_path: Option<PathBuf>,
+    generation: u64,
 }
+
+struct CachedAnalysis {
+    generation: u64,
+    fingerprint: String,
+    analysis: Arc<PackAnalysis>,
+}
+
+#[derive(Default)]
+struct ServerState {
+    pack: Option<PackContext>,
+    cache: Option<CachedAnalysis>,
+    next_generation: u64,
+}
+
+#[cfg(test)]
+type TestAnalyzer = Arc<dyn Fn(&PackContext) -> Result<PackAnalysis, String> + Send + Sync>;
 
 /// Stateful MCP server: holds the opened pack and cache directory, exposes
 /// tools and the JSON-RPC 2.0 request handler shared by stdio and HTTP.
 pub struct McpServer {
     cache_dir: Option<PathBuf>,
-    pack: Option<PackContext>,
+    state: Mutex<ServerState>,
+    /// Serializes heavy analysis and mutations; state lock is never held while
+    /// loading jars or saving review files, so read-only/ping requests do not
+    /// queue behind a cold analysis.
+    work: Mutex<()>,
+    #[cfg(test)]
+    analyzer: Option<TestAnalyzer>,
 }
 
 impl McpServer {
     pub fn new(cache_dir: Option<PathBuf>) -> Self {
         Self {
             cache_dir,
-            pack: None,
+            state: Mutex::new(ServerState::default()),
+            work: Mutex::new(()),
+            #[cfg(test)]
+            analyzer: None,
         }
     }
 
-    /// Selects the pack for subsequent tool calls and verifies it can be loaded.
-    pub fn open_pack(&mut self, path: PathBuf, index_path: Option<PathBuf>) -> Result<(), String> {
-        let path = path
-            .canonicalize()
-            .map_err(|error| format!("Не удалось открыть путь {}: {error}", path.display()))?;
-        if !path.is_dir() {
-            return Err(format!(
-                "Путь не является папкой сборки: {}",
-                path.display()
-            ));
-        }
-        let index_path = match index_path {
-            Some(index_path) => {
-                let index_path = index_path.canonicalize().map_err(|error| {
-                    format!(
-                        "Не удалось открыть индекс {}: {error}",
-                        index_path.display()
-                    )
-                })?;
-                if !index_path.is_file() {
-                    return Err(format!("Файл индекса не найден: {}", index_path.display()));
-                }
-                Some(index_path)
-            }
-            None => None,
-        };
-        let context = PackContext { path, index_path };
-        self.analyze_context(&context)?;
-        self.pack = Some(context);
+    #[cfg(test)]
+    fn with_analyzer(analyzer: TestAnalyzer) -> Self {
+        let mut server = Self::new(None);
+        server.analyzer = Some(analyzer);
+        server
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, ServerState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn lock_work(&self) -> MutexGuard<'_, ()> {
+        self.work.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Selects the pack for subsequent tool calls. Only paths are validated
+    /// here; the analysis itself is run lazily on the first tool call so
+    /// `--pack` startup and `/health` stay instant.
+    pub fn open_pack(&self, path: PathBuf, index_path: Option<PathBuf>) -> Result<(), String> {
+        let _work = self.lock_work();
+        let (path, index_path) = validate_pack_paths(path, index_path)?;
+        let mut state = self.lock_state();
+        let generation = next_generation(&mut state);
+        state.pack = Some(PackContext {
+            path,
+            index_path,
+            generation,
+        });
+        state.cache = None;
         Ok(())
     }
 
     /// Handles one JSON-RPC message. Returns `None` for notifications.
-    pub fn handle_request(&mut self, request: &Value) -> Option<Value> {
+    pub fn handle_request(&self, request: &Value) -> Option<Value> {
         let Some(object) = request.as_object() else {
             return Some(rpc_error(
                 Value::Null,
@@ -114,34 +141,131 @@ impl McpServer {
         }
     }
 
-    fn analyze(&self) -> Result<PackAnalysis, String> {
-        let Some(context) = &self.pack else {
-            return Err(
-                "Сборка не открыта. Вызовите open_pack с путём к инстансу или папке сборки."
-                    .to_string(),
-            );
-        };
-        self.analyze_context(context)
+    fn current_context(&self) -> Result<PackContext, String> {
+        self.lock_state().pack.clone().ok_or_else(|| {
+            "Сборка не открыта. Вызовите open_pack с путём к инстансу или папке сборки.".to_string()
+        })
+    }
+
+    fn fingerprint_for(&self, context: &PackContext) -> String {
+        analysis_input_fingerprint(&context.path, context.index_path.as_deref())
+    }
+
+    fn cached_analysis(
+        &self,
+        context: &PackContext,
+        fingerprint: &str,
+    ) -> Option<Arc<PackAnalysis>> {
+        let state = self.lock_state();
+        state
+            .cache
+            .as_ref()
+            .filter(|cache| {
+                cache.generation == context.generation && cache.fingerprint == fingerprint
+            })
+            .map(|cache| Arc::clone(&cache.analysis))
+    }
+
+    fn store_cache(
+        &self,
+        context: &PackContext,
+        fingerprint: String,
+        analysis: &Arc<PackAnalysis>,
+    ) {
+        let mut state = self.lock_state();
+        if state
+            .pack
+            .as_ref()
+            .is_some_and(|current| current.generation == context.generation)
+        {
+            state.cache = Some(CachedAnalysis {
+                generation: context.generation,
+                fingerprint,
+                analysis: Arc::clone(analysis),
+            });
+        }
+    }
+
+    fn analysis(&self) -> Result<Arc<PackAnalysis>, String> {
+        let context = self.current_context()?;
+        let fingerprint = self.fingerprint_for(&context);
+        if let Some(analysis) = self.cached_analysis(&context, &fingerprint) {
+            return Ok(analysis);
+        }
+
+        let _work = self.lock_work();
+        let context = self.current_context()?;
+        let fingerprint = self.fingerprint_for(&context);
+        if let Some(analysis) = self.cached_analysis(&context, &fingerprint) {
+            return Ok(analysis);
+        }
+        let analysis = Arc::new(self.analyze_context(&context)?);
+        self.store_cache(&context, fingerprint, &analysis);
+        Ok(analysis)
+    }
+
+    fn mutate_analysis<F>(&self, mutate: F) -> Result<Arc<PackAnalysis>, String>
+    where
+        F: FnOnce(&PackContext) -> Result<PackAnalysis, String>,
+    {
+        let _work = self.lock_work();
+        let context = self.current_context()?;
+        let analysis = Arc::new(mutate(&context)?);
+        let fingerprint = self.fingerprint_for(&context);
+        self.store_cache(&context, fingerprint, &analysis);
+        Ok(analysis)
+    }
+
+    fn load_options<'a>(&'a self, context: &'a PackContext) -> LoadOptions<'a> {
+        LoadOptions {
+            index_path: context.index_path.as_deref(),
+            cache_dir: self.cache_dir.as_deref(),
+        }
     }
 
     fn analyze_context(&self, context: &PackContext) -> Result<PackAnalysis, String> {
-        load_and_analyze_with_options(
-            &context.path,
-            LoadOptions {
-                index_path: context.index_path.as_deref(),
-                cache_dir: self.cache_dir.as_deref(),
-            },
-        )
-        .map_err(|error| error.to_string())
+        #[cfg(test)]
+        if let Some(analyzer) = &self.analyzer {
+            return analyzer(context);
+        }
+        load_and_analyze_with_options(&context.path, self.load_options(context))
+            .map_err(|error| error.to_string())
     }
 
-    fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+    fn tool_open_pack(&self, path: PathBuf, index_path: Option<PathBuf>) -> Result<Value, String> {
+        let _work = self.lock_work();
+        let (path, index_path) = validate_pack_paths(path, index_path)?;
+        let candidate = PackContext {
+            path,
+            index_path,
+            generation: 0,
+        };
+        let fingerprint_before = self.fingerprint_for(&candidate);
+        let analysis = Arc::new(self.analyze_context(&candidate)?);
+        let fingerprint_after = self.fingerprint_for(&candidate);
+        let mut state = self.lock_state();
+        let generation = next_generation(&mut state);
+        state.pack = Some(PackContext {
+            path: candidate.path,
+            index_path: candidate.index_path,
+            generation,
+        });
+        state.cache = (fingerprint_before == fingerprint_after).then(|| CachedAnalysis {
+            generation,
+            fingerprint: fingerprint_after,
+            analysis: Arc::clone(&analysis),
+        });
+        drop(state);
+        self.overview_from(&analysis)
+    }
+
+    fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
         match method {
             "initialize" => {
                 let version = params
                     .get("protocolVersion")
                     .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
+                    .filter(|value| SUPPORTED_PROTOCOL_VERSIONS.contains(value))
                     .unwrap_or(DEFAULT_PROTOCOL_VERSION);
                 Ok(json!({
                     "protocolVersion": version,
@@ -199,13 +323,12 @@ impl McpServer {
         }
     }
 
-    fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+    fn call_tool(&self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
             "open_pack" => {
                 let path = arg_str(args, "path")?;
                 let index_path = optional_str(args, "indexPath")?.map(PathBuf::from);
-                self.open_pack(PathBuf::from(path), index_path)?;
-                self.overview()
+                self.tool_open_pack(PathBuf::from(path), index_path)
             }
             "get_pack_overview" => self.overview(),
             "list_mods" => self.tool_list_mods(args),
@@ -222,7 +345,11 @@ impl McpServer {
     }
 
     fn overview(&self) -> Result<Value, String> {
-        let analysis = self.analyze()?;
+        let analysis = self.analysis()?;
+        self.overview_from(&analysis)
+    }
+
+    fn overview_from(&self, analysis: &PackAnalysis) -> Result<Value, String> {
         let items = &analysis.items;
         let rejected = items
             .functional_overlaps
@@ -283,7 +410,7 @@ impl McpServer {
 
     fn tool_list_mods(&self, args: &Value) -> Result<Value, String> {
         let query = optional_str(args, "query")?.map(|value| value.to_lowercase());
-        let analysis = self.analyze()?;
+        let analysis = self.analysis()?;
         let mods: Vec<_> = analysis
             .mods
             .iter()
@@ -311,7 +438,7 @@ impl McpServer {
 
     fn tool_get_mod(&self, args: &Value) -> Result<Value, String> {
         let wanted = arg_str(args, "modId")?;
-        let analysis = self.analyze()?;
+        let analysis = self.analysis()?;
         let Some(node) = analysis
             .mods
             .iter()
@@ -335,7 +462,7 @@ impl McpServer {
             return Err("Параметр «source» должен быть all, rule или index".to_string());
         }
         let mod_filter = optional_str(args, "modId")?;
-        let analysis = self.analyze()?;
+        let analysis = self.analysis()?;
         let items = &analysis.items;
         let mod_matches = |mods: &[ModRef]| match &mod_filter {
             None => true,
@@ -420,20 +547,18 @@ impl McpServer {
         let reason = arg_str(args, "reason")?;
         let confidence = parse_confidence(optional_str(args, "confidence")?)?;
         let category = optional_str(args, "category")?;
-        let context = self.require_pack()?;
-        let analysis = save_ai_verdict_with_options(
-            &context.path,
-            &candidate_id,
-            verdict,
-            &reason,
-            confidence,
-            category.as_deref(),
-            LoadOptions {
-                index_path: context.index_path.as_deref(),
-                cache_dir: self.cache_dir.as_deref(),
-            },
-        )
-        .map_err(|error| error.to_string())?;
+        let analysis = self.mutate_analysis(|context| {
+            save_ai_verdict_with_options(
+                &context.path,
+                &candidate_id,
+                verdict,
+                &reason,
+                confidence,
+                category.as_deref(),
+                self.load_options(context),
+            )
+            .map_err(|error| error.to_string())
+        })?;
         let effective_ref = find_verdict(&analysis.items, &candidate_id);
         let overridden = effective_ref.is_some_and(|verdict| verdict.source == VerdictSource::User);
         let effective = serde_json::to_value(effective_ref).map_err(json_error)?;
@@ -453,16 +578,10 @@ impl McpServer {
 
     fn tool_clear_overlap_verdict(&self, args: &Value) -> Result<Value, String> {
         let candidate_id = arg_str(args, "candidateId")?;
-        let context = self.require_pack()?;
-        let analysis = clear_ai_verdict_with_options(
-            &context.path,
-            &candidate_id,
-            LoadOptions {
-                index_path: context.index_path.as_deref(),
-                cache_dir: self.cache_dir.as_deref(),
-            },
-        )
-        .map_err(|error| error.to_string())?;
+        let analysis = self.mutate_analysis(|context| {
+            clear_ai_verdict_with_options(&context.path, &candidate_id, self.load_options(context))
+                .map_err(|error| error.to_string())
+        })?;
         let effective_ref = find_verdict(&analysis.items, &candidate_id);
         let overridden = effective_ref.is_some_and(|verdict| verdict.source == VerdictSource::User);
         let effective = serde_json::to_value(effective_ref).map_err(json_error)?;
@@ -480,21 +599,19 @@ impl McpServer {
         let reason = arg_str(args, "reason")?;
         let confidence = parse_confidence(optional_str(args, "confidence")?)?;
         let category = optional_str(args, "category")?;
-        let context = self.require_pack()?;
-        let analysis = save_ai_suggested_pair_with_options(
-            &context.path,
-            &first,
-            &second,
-            verdict,
-            &reason,
-            confidence,
-            category.as_deref(),
-            LoadOptions {
-                index_path: context.index_path.as_deref(),
-                cache_dir: self.cache_dir.as_deref(),
-            },
-        )
-        .map_err(|error| error.to_string())?;
+        let analysis = self.mutate_analysis(|context| {
+            save_ai_suggested_pair_with_options(
+                &context.path,
+                &first,
+                &second,
+                verdict,
+                &reason,
+                confidence,
+                category.as_deref(),
+                self.load_options(context),
+            )
+            .map_err(|error| error.to_string())
+        })?;
         let pair = analysis.items.suggested_overlaps.iter().find(|pair| {
             pair.mods.len() == 2
                 && ((pair.mods[0].mod_id.eq_ignore_ascii_case(&first)
@@ -508,17 +625,15 @@ impl McpServer {
 
     fn tool_remove_suggested_pair(&self, args: &Value) -> Result<Value, String> {
         let (first, second) = arg_mods_pair(args)?;
-        let context = self.require_pack()?;
-        let analysis = remove_ai_suggested_pair_with_options(
-            &context.path,
-            &first,
-            &second,
-            LoadOptions {
-                index_path: context.index_path.as_deref(),
-                cache_dir: self.cache_dir.as_deref(),
-            },
-        )
-        .map_err(|error| error.to_string())?;
+        let analysis = self.mutate_analysis(|context| {
+            remove_ai_suggested_pair_with_options(
+                &context.path,
+                &first,
+                &second,
+                self.load_options(context),
+            )
+            .map_err(|error| error.to_string())
+        })?;
         Ok(json!({
             "ok": true,
             "mods": [first, second],
@@ -531,7 +646,7 @@ impl McpServer {
         let mod_filter = optional_str(args, "modId")?;
         let tag_filter = optional_str(args, "tag")?;
         let limit = optional_usize(args, "limit")?.unwrap_or(50).clamp(1, 200);
-        let analysis = self.analyze()?;
+        let analysis = self.analysis()?;
         let items = &analysis.items;
         if !items.available {
             return Err(index_unavailable(items));
@@ -575,7 +690,7 @@ impl McpServer {
     fn tool_get_item_recipes(&self, args: &Value) -> Result<Value, String> {
         let item_id = arg_str(args, "itemId")?;
         let limit = optional_usize(args, "limit")?.unwrap_or(50).clamp(1, 200);
-        let analysis = self.analyze()?;
+        let analysis = self.analysis()?;
         let items = &analysis.items;
         if !items.available {
             return Err(index_unavailable(items));
@@ -628,12 +743,45 @@ impl McpServer {
             }
         }))
     }
+}
 
-    fn require_pack(&self) -> Result<&PackContext, String> {
-        self.pack.as_ref().ok_or_else(|| {
-            "Сборка не открыта. Вызовите open_pack с путём к инстансу или папке сборки.".to_string()
-        })
+fn validate_pack_paths(
+    path: PathBuf,
+    index_path: Option<PathBuf>,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let path = path
+        .canonicalize()
+        .map_err(|error| format!("Не удалось открыть путь {}: {error}", path.display()))?;
+    if !path.is_dir() {
+        return Err(format!(
+            "Путь не является папкой сборки: {}",
+            path.display()
+        ));
     }
+    let index_path = match index_path {
+        Some(index_path) => {
+            let index_path = index_path.canonicalize().map_err(|error| {
+                format!(
+                    "Не удалось открыть индекс {}: {error}",
+                    index_path.display()
+                )
+            })?;
+            if !index_path.is_file() {
+                return Err(format!("Файл индекса не найден: {}", index_path.display()));
+            }
+            Some(index_path)
+        }
+        None => None,
+    };
+    Ok((path, index_path))
+}
+
+fn next_generation(state: &mut ServerState) -> u64 {
+    state.next_generation = state.next_generation.wrapping_add(1);
+    if state.next_generation == 0 {
+        state.next_generation = 1;
+    }
+    state.next_generation
 }
 
 enum RpcError {
@@ -766,6 +914,7 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "open_pack",
+            "annotations": {"readOnlyHint": false, "destructiveHint": false},
             "description": "Открыть сборку Minecraft (инстанс Prism/MultiMC, папку сборки, mods или папку с jar). Возвращает обзор сборки.",
             "inputSchema": {
                 "type": "object",
@@ -784,6 +933,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_pack_overview",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
             "description": "Сводка открытой сборки: метаданные, проблемы зависимостей, статус индекса, счётчики повторов и дублей.",
             "inputSchema": {
                 "type": "object",
@@ -792,6 +942,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "list_mods",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
             "description": "Список модов сборки с метаданными, зависимостями и статусом. Можно отфильтровать строкой query по modId, названию или описанию.",
             "inputSchema": {
                 "type": "object",
@@ -805,6 +956,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_mod",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
             "description": "Один мод по modId или key: полные метаданные, зависимости и связанные проблемы.",
             "inputSchema": {
                 "type": "object",
@@ -819,6 +971,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "list_overlap_candidates",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
             "description": "Кандидаты в повторы функционала: правила/jar (rule:<category>) и пересечения по индексу (index:<a>:<b>) с кандидатными ID, причинами, общими сигналами и текущими вердиктами; плюс предложенные ранее пары.",
             "inputSchema": {
                 "type": "object",
@@ -837,6 +990,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "set_overlap_verdict",
+            "annotations": {"readOnlyHint": false, "destructiveHint": true},
             "description": "Сохранить вердикт ИИ для кандидата из list_overlap_candidates: same_function (одно и то же), different (не одно и то же), compatible_addition (совместимое дополнение). Обязательно обоснование reason. Ручные решения пользователя имеют приоритет.",
             "inputSchema": {
                 "type": "object",
@@ -868,6 +1022,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "clear_overlap_verdict",
+            "annotations": {"readOnlyHint": false, "destructiveHint": true},
             "description": "Удалить сохранённый вердикт ИИ для кандидата.",
             "inputSchema": {
                 "type": "object",
@@ -882,6 +1037,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "suggest_overlap_pair",
+            "annotations": {"readOnlyHint": false, "destructiveHint": false},
             "description": "Предложить пару модов, которой не было среди кандидатов. Оба modId должны существовать в сборке; verdict только same_function или compatible_addition.",
             "inputSchema": {
                 "type": "object",
@@ -913,6 +1069,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "remove_suggested_pair",
+            "annotations": {"readOnlyHint": false, "destructiveHint": true},
             "description": "Удалить ранее предложенную ИИ пару по двум modId (порядок не важен).",
             "inputSchema": {
                 "type": "object",
@@ -930,6 +1087,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search_items",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
             "description": "Поиск предметов в загруженном индексе по id/названию/тегу, моду и тегу. Требует fixpack-index.json.",
             "inputSchema": {
                 "type": "object",
@@ -957,6 +1115,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_item_recipes",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
             "description": "Рецепты из индекса, где предмет является выходом или ингредиентом. Требует fixpack-index.json.",
             "inputSchema": {
                 "type": "object",
@@ -979,7 +1138,7 @@ fn tool_definitions() -> Vec<Value> {
 }
 
 /// Serves MCP JSON-RPC requests over minimal HTTP/1.1 (`POST /mcp`, `GET /health`).
-pub fn serve_http(listener: TcpListener, server: Arc<Mutex<McpServer>>) -> std::io::Result<()> {
+pub fn serve_http(listener: TcpListener, server: Arc<McpServer>) -> std::io::Result<()> {
     for stream in listener.incoming() {
         let stream = stream?;
         let server = Arc::clone(&server);
@@ -1024,10 +1183,7 @@ fn read_http_line(reader: &mut BufReader<TcpStream>, max_len: usize) -> std::io:
     Ok(HttpLine::Line(String::from_utf8_lossy(&line).into_owned()))
 }
 
-fn handle_http_connection(
-    mut stream: TcpStream,
-    server: Arc<Mutex<McpServer>>,
-) -> std::io::Result<()> {
+fn handle_http_connection(mut stream: TcpStream, server: Arc<McpServer>) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -1153,16 +1309,7 @@ fn handle_http_connection(
                 );
             }
             let response = match serde_json::from_slice::<Value>(&body) {
-                Ok(request) => match server.lock() {
-                    Ok(mut server) => server.handle_request(&request),
-                    Err(_) => {
-                        return write_json(
-                            &mut stream,
-                            "500 Internal Server Error",
-                            &rpc_error(Value::Null, -32603, "Сервер недоступен"),
-                        );
-                    }
-                },
+                Ok(request) => server.handle_request(&request),
                 Err(error) => Some(parse_error_response(error.to_string())),
             };
             match response {
@@ -1272,4 +1419,300 @@ fn write_response(
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    use fixpack_core::domain::analysis::Summary;
+    use fixpack_core::domain::metadata::LoaderKind;
+    use fixpack_core::domain::pack::{PackFormat, PackInfo};
+
+    use super::*;
+
+    fn empty_analysis(name: &str) -> PackAnalysis {
+        PackAnalysis {
+            pack: PackInfo {
+                name: name.to_string(),
+                format: PackFormat::ModsDirectory,
+                loader: LoaderKind::Unknown,
+                loader_version: None,
+                minecraft_version: None,
+                source_path: "/tmp/fixpack-test".to_string(),
+            },
+            mods: Vec::new(),
+            edges: Vec::new(),
+            issues: Vec::new(),
+            summary: Summary {
+                mods_count: 0,
+                edges_count: 0,
+                errors_count: 0,
+                warnings_count: 0,
+            },
+            items: ItemIndexView {
+                available: false,
+                source_path: None,
+                error: None,
+                error_kind: None,
+                version_warning: None,
+                format_version: None,
+                minecraft_version: None,
+                loader: None,
+                loader_version: None,
+                generated_at: None,
+                items_count: 0,
+                recipes_count: 0,
+                mods_count: 0,
+                items: Vec::new(),
+                recipes: Vec::new(),
+                duplicate_items: Vec::new(),
+                duplicate_recipes: Vec::new(),
+                functional_overlaps: Vec::new(),
+                index_similarities: Vec::new(),
+                suggested_overlaps: Vec::new(),
+                review_warnings: Vec::new(),
+            },
+        }
+    }
+
+    fn call_result(response: Option<Value>) -> Value {
+        response.expect("response")["result"].clone()
+    }
+
+    fn overview_json(server: &McpServer) -> Value {
+        let result = call_result(server.handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_pack_overview", "arguments": {} }
+        })));
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn analysis_is_lazy_and_cached_until_inputs_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let pack = temp.path();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let analyzer_calls = Arc::clone(&calls);
+        let server = McpServer::with_analyzer(Arc::new(move |_context| {
+            let call = analyzer_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(empty_analysis(&format!("call-{call}")))
+        }));
+        server.open_pack(pack.to_path_buf(), None).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        server
+            .handle_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "ping"
+            }))
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let first = overview_json(&server);
+        assert_eq!(first["pack"]["name"], "call-1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let second = overview_json(&server);
+        assert_eq!(second["pack"]["name"], "call-1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        fs::write(pack.join("fixpack-index.json"), b"{}").unwrap();
+        let third = overview_json(&server);
+        assert_eq!(third["pack"]["name"], "call-2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn failed_open_pack_keeps_previous_pack_and_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let pack = temp.path().join("pack");
+        fs::create_dir_all(&pack).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let analyzer_calls = Arc::clone(&calls);
+        let server = McpServer::with_analyzer(Arc::new(move |_context| {
+            analyzer_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(empty_analysis("kept"))
+        }));
+        server.open_pack(pack, None).unwrap();
+        assert_eq!(overview_json(&server)["pack"]["name"], "kept");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let missing = temp.path().join("missing");
+        assert!(server.open_pack(missing, None).is_err());
+        assert_eq!(overview_json(&server)["pack"]["name"], "kept");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn opening_new_pack_invalidates_previous_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let analyzer_calls = Arc::clone(&calls);
+        let server = McpServer::with_analyzer(Arc::new(move |context| {
+            analyzer_calls.fetch_add(1, Ordering::SeqCst);
+            let name = context.path.file_name().unwrap().to_string_lossy();
+            Ok(empty_analysis(&name))
+        }));
+
+        server.open_pack(first, None).unwrap();
+        assert_eq!(overview_json(&server)["pack"]["name"], "first");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        server.open_pack(second, None).unwrap();
+        assert_eq!(overview_json(&server)["pack"]["name"], "second");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(overview_json(&server)["pack"]["name"], "second");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn failed_tool_open_pack_keeps_current_pack_and_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let good = temp.path().join("good");
+        let bad = temp.path().join("bad");
+        fs::create_dir_all(&good).unwrap();
+        fs::create_dir_all(&bad).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let analyzer_calls = Arc::clone(&calls);
+        let server = McpServer::with_analyzer(Arc::new(move |context| {
+            if context.path.ends_with("bad") {
+                return Err("analysis failed".to_string());
+            }
+            analyzer_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(empty_analysis("kept"))
+        }));
+        server.open_pack(good, None).unwrap();
+        assert_eq!(overview_json(&server)["pack"]["name"], "kept");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let failed = call_result(server.handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "open_pack",
+                "arguments": { "path": bad.to_string_lossy() }
+            }
+        })));
+        assert_eq!(failed["isError"], true);
+        assert!(failed["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("analysis failed"));
+        assert_eq!(overview_json(&server)["pack"]["name"], "kept");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ping_list_and_unknown_methods_do_not_wait_for_slow_analysis() {
+        let temp = tempfile::tempdir().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let started_tx = Mutex::new(started_tx);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let analyzer_calls = Arc::clone(&calls);
+        let server = Arc::new(McpServer::with_analyzer(Arc::new(move |_context| {
+            analyzer_calls.fetch_add(1, Ordering::SeqCst);
+            started_tx.lock().unwrap().send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(empty_analysis("slow"))
+        })));
+        server.open_pack(temp.path().to_path_buf(), None).unwrap();
+
+        let analysis_server = Arc::clone(&server);
+        let analysis_thread = thread::spawn(move || {
+            analysis_server.handle_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "get_pack_overview", "arguments": {} }
+            }))
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("analysis started");
+
+        let queued_server = Arc::clone(&server);
+        let queued_thread = thread::spawn(move || {
+            queued_server.handle_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "get_pack_overview", "arguments": {} }
+            }))
+        });
+
+        let ping_server = Arc::clone(&server);
+        let (ping_tx, ping_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let response = ping_server.handle_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "ping"
+            }));
+            let _ = ping_tx.send(response);
+        });
+        let ping = ping_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ping must not wait for analysis");
+        assert_eq!(ping.unwrap()["result"], json!({}));
+
+        let list_server = Arc::clone(&server);
+        let (list_tx, list_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let response = list_server.handle_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/list"
+            }));
+            let _ = list_tx.send(response);
+        });
+        let list = list_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("tools/list must not wait for analysis");
+        assert!(list.unwrap()["result"]["tools"].is_array());
+
+        let unknown_tool = server
+            .handle_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "missing_tool", "arguments": {} }
+            }))
+            .unwrap();
+        assert_eq!(unknown_tool["error"]["code"], -32602);
+        let unknown_method = server
+            .handle_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "resources/list"
+            }))
+            .unwrap();
+        assert_eq!(unknown_method["error"]["code"], -32601);
+
+        release_tx.send(()).unwrap();
+        let analysis = analysis_thread.join().unwrap().unwrap();
+        let queued = queued_thread.join().unwrap().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for response in [analysis, queued] {
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            let overview: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(overview["pack"]["name"], "slow");
+        }
+    }
 }

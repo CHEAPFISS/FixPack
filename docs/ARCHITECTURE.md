@@ -27,7 +27,8 @@ MCP client (ИИ)    ──stdio/HTTP──▶  crates/fixpack-mcp/  ──▶  
   `save_overlap_decision*`) и маппинг ошибок адаптеров в `ImportError`. Оркестрация без
   собственных правил анализа.
 - `crates/fixpack-mcp/src/` — транспортная оболочка MCP: JSON-RPC 2.0 диспетчер,
-  инструменты, stdio и запасной HTTP-транспорт. Вызывает только сценарии `fixpack-core`
+  инструменты, stdio и запасной HTTP-транспорт, а также кэш последнего `PackAnalysis` по
+  отпечатку входов из `fixpack-core`. Вызывает только сценарии `fixpack-core`
   (`LoadOptions` + `cache_dir`), логики анализа не содержит.
 - `src-tauri/src/lib.rs` — тонкая оболочка: Tauri-команды, путь к app-cache, регистрация
   плагина диалогов и state `McpState`. Логики анализа и разбора файлов здесь нет.
@@ -55,9 +56,10 @@ MCP client (ИИ)    ──stdio/HTTP──▶  crates/fixpack-mcp/  ──▶  
 | `adapters/fabric.rs`, `adapters/neoforge.rs` | Парсеры `fabric.mod.json` и `META-INF/(neoforge.)mods.toml`. |
 | `adapters/index.rs` | Поиск `fixpack-index.json`, проверка размера/схемы, нормализация записей, кэш разобранного индекса по SHA-1. |
 | `adapters/review.rs` | Чтение/запись `fixpack-overlaps-review.json` и `fixpack-overlaps-manual.json` (лимит 16 МиБ, `schemaVersion <= 1`, атомарная запись); поиск файлов рядом с инстанцией/сборкой. |
+| `adapters/fingerprint.rs` | Дешёвый SHA-1-отпечаток входов анализа (`analysis_input_fingerprint`): пути/метаданные `mmc-pack.json`, jar-файлов в папке модов, найденного/явного индекса и review/manual-файлов (только размер и mtime, без чтения содержимого). |
 | `adapters/sha1.rs` | Собственный потоковый SHA-1 (`Sha1::update`/`finish_hex`, `sha1_hex`) для ключей кэша (не для безопасности); новых зависимостей не требует. |
 | `application.rs` | `LoadOptions { index_path, cache_dir }`, `ImportError`; сценарии загрузки/анализа, сохранения/очистки AI-вердиктов и предложенных пар, ручных решений. |
-| `crates/fixpack-mcp` | MCP-сервер: JSON-RPC `initialize`/`ping`/`tools/list`/`tools/call`, 11 инструментов, stdio и HTTP-транспорт (`POST /mcp`, `GET /health`). |
+| `crates/fixpack-mcp` | MCP-сервер: JSON-RPC `initialize`/`ping`/`tools/list`/`tools/call`, 11 инструментов, stdio и HTTP-транспорт (`POST /mcp`, `GET /health`); кэш `PackAnalysis` с инвалидацией по `analysis_input_fingerprint`, отдельные блокировки состояния и тяжёлой работы, single-flight анализ. |
 | `src-tauri/src/mcp.rs` | Управление дочерним процессом `fixpack-mcp` из UI: подбор свободного порта, `--http`/`--pack`/`--index`/`--cache-dir`, статус, остановка при выходе. |
 
 ## 3. Поток данных: от выбора сборки до `PackAnalysis`
@@ -178,6 +180,13 @@ MCP client (ИИ)    ──stdio/HTTP──▶  crates/fixpack-mcp/  ──▶  
   кэша игнорируется, ошибки записи не ломают загрузку, ошибки чтения jar не кэшируются.
 - **Общие пути.** Tauri передаёт `<app_cache_dir>/fixpack` в `LoadOptions.cache_dir`
   (`fixpack_cache_dir`); `load_and_analyze(path)` без опций кэш не использует.
+- **Кэш анализа в MCP.** `McpServer` хранит последний `Arc<PackAnalysis>` и перед
+  использованием сверяет `analysis_input_fingerprint` с путём индекса из `resolve_index_file` (дешёвые метаданные
+  файлов). Read-only инструменты при совпадении отпечатка отвечают из кэша; сохранение
+  вердиктов/пар выполняется под `work`-мьютексом и сразу обновляет кэш. Блокировка
+  состояния не удерживается во время анализа/записи, поэтому `ping`, `tools/list`,
+  `initialize` и ошибки неизвестных методов не ждут тяжёлый вызов; `--pack` в CLI только
+  проверяет пути и прогревается лениво при первом инструменте.
 - **Хранение вердиктов ИИ.** MCP-сервер (`crates/fixpack-mcp`) вызывает сценарии
   `save_ai_verdict_with_options`/`clear_ai_verdict_with_options`/
   `save_ai_suggested_pair_with_options`/`remove_ai_suggested_pair_with_options` из
@@ -275,6 +284,6 @@ MCP client (ИИ)    ──stdio/HTTP──▶  crates/fixpack-mcp/  ──▶  
   используются существующие crate-ы; `fixpack-mcp` обходится `serde_json` и std (HTTP на
   `TcpListener`).
 - Домен не должен знать о файлах и Tauri; фронтенд — о Rust-модулях и прямых `invoke`;
-  `fixpack-mcp` — только транспорт и вызовы сценариев ядра.
+  `fixpack-mcp` — только транспорт, кэш анализа и вызовы сценариев ядра.
 - Лимиты и атомарность записи (128 МиБ индекс, 16 МиБ review, временный файл + rename для
   кэша) сохраняйте при изменении адаптеров.

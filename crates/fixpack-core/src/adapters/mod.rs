@@ -2,6 +2,7 @@
 //! has its own error enum; `application` maps them to user-facing errors.
 
 pub mod fabric;
+pub mod fingerprint;
 pub mod index;
 pub mod jar;
 pub mod neoforge;

@@ -46,6 +46,12 @@ pub struct LoadOptions<'a> {
     pub cache_dir: Option<&'a Path>,
 }
 
+/// Cheap metadata fingerprint of the inputs read by [`load_and_analyze_with_options`]:
+/// pack structure, mods directory, resolved index and stored review/manual files.
+pub fn analysis_input_fingerprint(path: &Path, index_override: Option<&Path>) -> String {
+    crate::adapters::fingerprint::analysis_input_fingerprint(path, index_override)
+}
+
 /// Loads a pack from `path`, picks up an optional index file and runs the pure
 /// analysis. A missing or broken index never fails the import: its error is
 /// carried in `items` so the rest of the report still works.
@@ -59,10 +65,7 @@ pub fn load_and_analyze_with_options(
 ) -> Result<PackAnalysis, ImportError> {
     let loaded = pack::load_pack(path, options.cache_dir).map_err(map_load_error)?;
 
-    let index_path = options
-        .index_path
-        .map(Path::to_path_buf)
-        .or_else(|| index::find_index_file(path));
+    let index_path = index::resolve_index_file(path, options.index_path);
     let source_path = index_path.as_ref().map(|path| path.display().to_string());
     let mut loaded_index = None;
     let mut error_kind = None;

@@ -119,6 +119,13 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Resolves an explicit index override or falls back to the pack locations.
+pub fn resolve_index_file(pack_path: &Path, index_override: Option<&Path>) -> Option<PathBuf> {
+    index_override
+        .map(Path::to_path_buf)
+        .or_else(|| find_index_file(pack_path))
+}
+
 /// Looks for the export-mod file in an instance (`fixpack-index.json`,
 /// `config/fixpack/fixpack-index.json`) or inside/next to a `mods` folder.
 pub fn find_index_file(pack_path: &Path) -> Option<PathBuf> {

@@ -40,12 +40,13 @@ crates/fixpack-core/       # всё, что не зависит от Tauri
     neoforge.rs            # парсер META-INF/(neoforge.)mods.toml
     index.rs               # поиск/чтение fixpack-index.json, кэш по sha1
     review.rs              # чтение/запись fixpack-overlaps-review/manual.json
+    fingerprint.rs         # дешёвый отпечаток входов анализа (mtime/size)
     sha1.rs                # потоковый SHA-1 для ключей кэша (не для безопасности)
   src/application.rs       # сценарии load_and_analyze*, save_ai_*, save_overlap_decision*
   src/lib.rs               # публичные реэкспорты fixpack-core
   tests/                   # интеграционные тесты через временные фикстуры
-crates/fixpack-mcp/        # MCP-сервер (stdio + HTTP fallback), только транспорт
-  src/lib.rs               # JSON-RPC диспетчер, инструменты, HTTP-транспорт
+crates/fixpack-mcp/        # MCP-сервер (stdio + HTTP fallback): транспорт + кэш анализа
+  src/lib.rs               # JSON-RPC диспетчер, инструменты, кэш PackAnalysis, HTTP-транспорт
   src/main.rs              # CLI: --pack, --index, --cache-dir, --http
   tests/mcp.rs             # тесты протокола, инструментов, HTTP и stdio
 src-tauri/                 # композиция: Tauri-команды, capabilities, конфиг, app-cache
@@ -78,8 +79,9 @@ docs/                      # PLAN.md, INDEX_FORMAT.md, OVERLAP_REVIEW_FORMAT.md,
   (ошибки индекса не валят импорт: попадают в `ItemIndexView.error`/`error_kind`).
 - `application.rs` — сценарии `load_and_analyze*`, `save_ai_verdict*`,
   `save_ai_suggested_pair*`, `save_overlap_decision*`; оркестрация без бизнес-правил.
-- `crates/fixpack-mcp` — транспортная оболочка (JSON-RPC, инструменты, HTTP); только вызывает
-  сценарии `fixpack-core`, логики анализа не содержит.
+- `crates/fixpack-mcp` — транспортная оболочка (JSON-RPC, инструменты, HTTP) с внутренним
+  кэшем `PackAnalysis` по отпечатку входов; вызывает только сценарии `fixpack-core`,
+  логики анализа не содержит.
 - `src-tauri` — только тонкие команды, app-cache root для кэшей индекса и jar, регистрация
   плагинов и управление процессом `fixpack-mcp` (`mcp.rs`), без логики анализа.
 - Фронтенд не знает о Rust-модулях, только о JSON-типах из `src/lib/types.ts`.
@@ -93,7 +95,7 @@ pnpm tauri dev            # запуск приложения (Vite + Tauri)
 pnpm dev                  # только Vite (без Tauri IPC не работает анализ)
 pnpm build                # tsc --noEmit + vite build
 cargo test -p fixpack-core
-cargo build -p fixpack-mcp
+cargo build --release -p fixpack-mcp  # release-бинарь для реальной работы
 cargo test -p fixpack-mcp
 bash scripts/stage-mcp-sidecar.sh debug  # staged sidecar для cargo check/test -p fixpack
 cargo check -p fixpack    # компиляция Tauri-оболочки
@@ -217,6 +219,11 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
   HTTP-режим только локальный, без TLS/авторизации, но `POST /mcp` требует
   `Content-Type: application/json` и отклоняет кросс-доменные запросы браузера; процесс
   останавливается кнопкой и при выходе из приложения.
+- Кэш анализа MCP в памяти инвалидируется по отпечатку метаданных входов (размер+mtime;
+  содержимое не читается, поэтому правка с тем же размером/mtime или только прав
+  доступа может не заметиться). Ленивое `--pack` валидирует только путь, анализ — на
+  первом инструменте; состояние и кэш общие для stdio/HTTP, тяжёлая работа идёт под
+  отдельной очередью от `state`-мьютекса.
 - Сигнатуры jar: пакеты/namespaces/имена рецептов/mixin-конфиги из central directory
   плюс ключи `assets/<ns>/lang/en_us.json` (≤1 МиБ на файл, только объект верхнего уровня,
   ≤64 ключей); сильные совпадения — `medium`, ≥2 слабых сигнала (включая ≥2 общих

@@ -107,6 +107,20 @@ fn mods_directory_pack(name: String, source_path: String, mods_dir: PathBuf) -> 
     }
 }
 
+/// Detects the directory that holds the pack's top-level jars using only path
+/// checks, so the analysis fingerprint does not read or parse pack files.
+pub(crate) fn detect_mods_dir(path: &Path) -> Option<PathBuf> {
+    if path.join("mmc-pack.json").is_file() {
+        let mods_dir = path.join("minecraft").join("mods");
+        return mods_dir.is_dir().then_some(mods_dir);
+    }
+    let nested_mods = path.join("mods");
+    if nested_mods.is_dir() {
+        return Some(nested_mods);
+    }
+    contains_jar(path).then(|| path.to_path_buf())
+}
+
 /// Detects `.mrpack` (Modrinth) and CurseForge zips by their manifest entry so
 /// the user gets a clear "next stage" message.
 fn detect_archive(path: &Path) -> PackLoadError {
@@ -267,7 +281,7 @@ fn contains_jar(path: &Path) -> bool {
         .any(|entry| entry.path().is_file() && has_jar_extension(&entry.path()))
 }
 
-fn has_jar_extension(path: &Path) -> bool {
+pub(crate) fn has_jar_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
