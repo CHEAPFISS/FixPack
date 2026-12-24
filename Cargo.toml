@@ -5,3 +5,11 @@ members = ["crates/fixpack-core", "crates/fixpack-mcp", "src-tauri"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+
+# Make dev/debug builds (Tauri dev and the debug sidecar) usable without giving
+# up fast recompilation: dependencies are optimized, workspace crates lightly.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

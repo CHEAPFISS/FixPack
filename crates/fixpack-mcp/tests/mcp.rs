@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -89,7 +89,7 @@ fn make_fixture(path: &Path) {
     );
 }
 
-fn call_tool(server: &mut McpServer, id: i64, name: &str, arguments: Value) -> Value {
+fn call_tool(server: &McpServer, id: i64, name: &str, arguments: Value) -> Value {
     let response = server
         .handle_request(&json!({
             "jsonrpc": "2.0",
@@ -132,7 +132,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     let temp = tempfile::tempdir().unwrap();
     let instance = temp.path().join("McpPack");
     make_fixture(&instance);
-    let mut server = McpServer::new(None);
+    let server = McpServer::new(None);
 
     let initialize = server
         .handle_request(&json!({
@@ -143,6 +143,15 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
         }))
         .unwrap();
     assert_eq!(initialize["result"]["protocolVersion"], "2024-11-05");
+    let unsupported = server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "initialize",
+            "params": { "protocolVersion": "2099-01-01" }
+        }))
+        .unwrap();
+    assert_eq!(unsupported["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(initialize["result"]["serverInfo"]["name"], "fixpack-mcp");
     assert!(initialize["result"]["capabilities"]["tools"].is_object());
     assert!(initialize["result"]["instructions"]
@@ -183,9 +192,22 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
+    let tool_list = tools["result"]["tools"].as_array().unwrap();
+    let overview_tool = tool_list
+        .iter()
+        .find(|tool| tool["name"] == "get_pack_overview")
+        .unwrap();
+    assert_eq!(overview_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(overview_tool["annotations"]["destructiveHint"], false);
+    let clear_tool = tool_list
+        .iter()
+        .find(|tool| tool["name"] == "clear_overlap_verdict")
+        .unwrap();
+    assert_eq!(clear_tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(clear_tool["annotations"]["destructiveHint"], true);
 
     let overview = tool_json(&call_tool(
-        &mut server,
+        &server,
         3,
         "open_pack",
         json!({ "path": instance.to_string_lossy() }),
@@ -199,13 +221,13 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     let empty = temp.path().join("EmptyDir");
     fs::create_dir_all(&empty).unwrap();
     let failed_open = tool_error(&call_tool(
-        &mut server,
+        &server,
         30,
         "open_pack",
         json!({ "path": empty.to_string_lossy() }),
     ));
     assert!(failed_open.contains("не похожа"));
-    let still_open = tool_json(&call_tool(&mut server, 31, "get_pack_overview", json!({})));
+    let still_open = tool_json(&call_tool(&server, 31, "get_pack_overview", json!({})));
     assert_eq!(still_open["pack"]["name"], "McpPack");
 
     let invalid_request = server.handle_request(&json!([1, 2, 3])).unwrap();
@@ -231,7 +253,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert!(null_arguments["result"]["content"][0]["text"].is_string());
 
     let mods = tool_json(&call_tool(
-        &mut server,
+        &server,
         4,
         "list_mods",
         json!({ "query": "alpha" }),
@@ -240,19 +262,14 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert_eq!(mods["mods"][0]["modId"], "alpha");
 
     let alpha = tool_json(&call_tool(
-        &mut server,
+        &server,
         5,
         "get_mod",
         json!({ "modId": "ALPHA" }),
     ));
     assert_eq!(alpha["mod"]["name"], "Alpha Metals");
 
-    let candidates = tool_json(&call_tool(
-        &mut server,
-        6,
-        "list_overlap_candidates",
-        json!({}),
-    ));
+    let candidates = tool_json(&call_tool(&server, 6, "list_overlap_candidates", json!({})));
     let functional = candidates["functionalOverlaps"].as_array().unwrap();
     let energy = functional
         .iter()
@@ -268,7 +285,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert!(!alpha_beta["sharedTags"].as_array().unwrap().is_empty());
 
     let search = tool_json(&call_tool(
-        &mut server,
+        &server,
         7,
         "search_items",
         json!({ "query": "copper", "modId": "alpha", "tag": "c:ingots" }),
@@ -277,7 +294,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert_eq!(search["items"][0]["id"], "alpha:copper_ingot");
 
     let recipes = tool_json(&call_tool(
-        &mut server,
+        &server,
         8,
         "get_item_recipes",
         json!({ "itemId": "alpha:copper_plate" }),
@@ -286,7 +303,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert_eq!(recipes["asOutput"]["recipes"][0]["id"], "alpha:plate");
 
     let saved = tool_json(&call_tool(
-        &mut server,
+        &server,
         9,
         "set_overlap_verdict",
         json!({
@@ -306,7 +323,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert!(content.contains("\"candidateId\": \"rule:energy\""));
 
     tool_json(&call_tool(
-        &mut server,
+        &server,
         10,
         "set_overlap_verdict",
         json!({
@@ -318,7 +335,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     ));
 
     let changed = tool_json(&call_tool(
-        &mut server,
+        &server,
         11,
         "list_overlap_candidates",
         json!({ "source": "rule" }),
@@ -337,7 +354,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert!(stored_content.contains("\"candidateId\": \"index:alpha:beta\""));
     assert!(stored_content.contains("\"confidence\": \"low\""));
     let index_only = tool_json(&call_tool(
-        &mut server,
+        &server,
         13,
         "list_overlap_candidates",
         json!({ "source": "index", "modId": "alpha" }),
@@ -351,7 +368,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert_eq!(alpha_beta["verdict"]["verdict"], "same_function");
 
     let suggested = tool_json(&call_tool(
-        &mut server,
+        &server,
         12,
         "suggest_overlap_pair",
         json!({
@@ -363,11 +380,11 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert_eq!(suggested["pair"]["mods"][0]["modId"], "alpha");
     assert_eq!(suggested["pair"]["mods"][1]["modId"], "createaddition");
 
-    let existing_candidate = tool_json(&call_tool(&mut server, 14, "get_pack_overview", json!({})));
+    let existing_candidate = tool_json(&call_tool(&server, 14, "get_pack_overview", json!({})));
     assert_eq!(existing_candidate["overlaps"]["suggested"], 1);
 
     let error = tool_error(&call_tool(
-        &mut server,
+        &server,
         15,
         "suggest_overlap_pair",
         json!({
@@ -379,7 +396,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert!(error.contains("уже есть среди кандидатов"));
 
     let error = tool_error(&call_tool(
-        &mut server,
+        &server,
         151,
         "suggest_overlap_pair",
         json!({
@@ -391,7 +408,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert!(error.contains("rule:energy"));
 
     let error = tool_error(&call_tool(
-        &mut server,
+        &server,
         16,
         "set_overlap_verdict",
         json!({
@@ -403,7 +420,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert!(error.contains("неизвестный кандидат"));
 
     let cleared = tool_json(&call_tool(
-        &mut server,
+        &server,
         17,
         "clear_overlap_verdict",
         json!({ "candidateId": "rule:energy" }),
@@ -411,7 +428,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert!(cleared["effective"].is_null());
 
     let error = tool_error(&call_tool(
-        &mut server,
+        &server,
         171,
         "remove_suggested_pair",
         json!({ "mods": ["alpha", "alpha"] }),
@@ -419,7 +436,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert!(error.contains("двух разных"));
 
     let removed = tool_json(&call_tool(
-        &mut server,
+        &server,
         18,
         "remove_suggested_pair",
         json!({ "mods": ["alpha", "createaddition"] }),
@@ -427,7 +444,7 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert_eq!(removed["remainingSuggestedPairs"], 0);
 
     let error = tool_error(&call_tool(
-        &mut server,
+        &server,
         19,
         "remove_suggested_pair",
         json!({ "mods": ["alpha", "createaddition"] }),
@@ -471,15 +488,15 @@ fn manual_decisions_override_mcp_verdicts() {
         }"#,
     )
     .unwrap();
-    let mut server = McpServer::new(None);
+    let server = McpServer::new(None);
     tool_json(&call_tool(
-        &mut server,
+        &server,
         1,
         "open_pack",
         json!({ "path": instance.to_string_lossy() }),
     ));
     let saved = tool_json(&call_tool(
-        &mut server,
+        &server,
         2,
         "set_overlap_verdict",
         json!({
@@ -491,6 +508,47 @@ fn manual_decisions_override_mcp_verdicts() {
     assert_eq!(saved["effective"]["verdict"], "same_function");
     assert_eq!(saved["effective"]["source"], "user");
     assert_eq!(saved["overriddenByUser"], true);
+}
+
+#[test]
+fn cached_analysis_picks_up_external_manual_decisions() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("CachedMcpPack");
+    make_fixture(&instance);
+    let server = McpServer::new(None);
+
+    let first = tool_json(&call_tool(
+        &server,
+        1,
+        "open_pack",
+        json!({ "path": instance.to_string_lossy() }),
+    ));
+    assert_eq!(first["overlaps"]["userDecisions"], 0);
+
+    let manual_dir = instance.join("config/fixpack");
+    fs::create_dir_all(&manual_dir).unwrap();
+    fs::write(
+        manual_dir.join("fixpack-overlaps-manual.json"),
+        r#"{
+          "schemaVersion": 1,
+          "reviews": [
+            {"candidateId": "rule:energy", "verdict": "same_function", "reason": "решение пользователя"}
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let second = tool_json(&call_tool(&server, 2, "get_pack_overview", json!({})));
+    assert_eq!(second["overlaps"]["userDecisions"], 1);
+    let candidates = tool_json(&call_tool(&server, 3, "list_overlap_candidates", json!({})));
+    let energy = candidates["functionalOverlaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["candidateId"] == "rule:energy")
+        .expect("energy candidate");
+    assert_eq!(energy["verdict"]["source"], "user");
+    assert_eq!(energy["overriddenByUser"], true);
 }
 
 fn http_request(address: std::net::SocketAddr, request: &str) -> (String, String) {
@@ -521,7 +579,7 @@ fn http_fallback_serves_jsonrpc() {
     let temp = tempfile::tempdir().unwrap();
     let instance = temp.path().join("HttpMcpPack");
     make_fixture(&instance);
-    let server = Arc::new(Mutex::new(McpServer::new(None)));
+    let server = Arc::new(McpServer::new(None));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server_for_thread = Arc::clone(&server);
@@ -643,6 +701,71 @@ fn http_fallback_serves_jsonrpc() {
     many_headers.push_str("\r\n");
     let (status, _) = http_request(address, &many_headers);
     assert_eq!(status, "HTTP/1.1 431 Request Header Fields Too Large");
+}
+
+#[test]
+fn http_handles_parallel_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("ParallelHttpPack");
+    make_fixture(&instance);
+    let server = Arc::new(McpServer::new(None));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || serve_http(listener, server));
+
+    let (status, body) = post_mcp(
+        address,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "open_pack",
+                "arguments": { "path": instance.to_string_lossy() }
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(serde_json::from_str::<Value>(&body)
+        .unwrap()
+        .get("error")
+        .is_none());
+
+    let mut handles = Vec::new();
+    for index in 0..8 {
+        handles.push(thread::spawn(move || {
+            let payload = if index % 2 == 0 {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": index,
+                    "method": "ping"
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": index,
+                    "method": "tools/call",
+                    "params": { "name": "get_pack_overview", "arguments": {} }
+                })
+            };
+            let (status, body) = post_mcp(address, &payload.to_string());
+            assert_eq!(status, "HTTP/1.1 200 OK");
+            let response: Value = serde_json::from_str(&body).unwrap();
+            assert!(
+                response.get("error").is_none(),
+                "unexpected error: {response}"
+            );
+            if index % 2 == 1 {
+                let text = response["result"]["content"][0]["text"].as_str().unwrap();
+                let overview: Value = serde_json::from_str(text).unwrap();
+                assert_eq!(overview["pack"]["name"], "ParallelHttpPack");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
 }
 
 #[test]

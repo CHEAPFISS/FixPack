@@ -2,7 +2,7 @@ use std::env;
 use std::io::{self, BufRead, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use fixpack_mcp::{parse_error_response, serve_http, McpServer};
 
@@ -23,7 +23,7 @@ fn main() {
 fn run() -> Result<(), String> {
     let cli = parse_args()?;
     let cache_dir = cli.cache_dir.or_else(default_cache_dir);
-    let mut server = McpServer::new(cache_dir);
+    let server = McpServer::new(cache_dir);
     if let Some(index) = cli.index {
         let Some(pack) = cli.pack.clone() else {
             return Err("--index используется только вместе с --pack".to_string());
@@ -108,7 +108,7 @@ fn default_cache_dir() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".cache").join("fixpack"))
 }
 
-fn run_stdio(mut server: McpServer) -> Result<(), String> {
+fn run_stdio(server: McpServer) -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -140,6 +140,5 @@ fn run_http(server: McpServer, address: &str) -> Result<(), String> {
         .local_addr()
         .map_err(|error| format!("Не удалось определить адрес HTTP-сервера: {error}"))?;
     eprintln!("FixPack MCP HTTP server: http://{local}/mcp");
-    serve_http(listener, Arc::new(Mutex::new(server)))
-        .map_err(|error| format!("Ошибка HTTP-сервера: {error}"))
+    serve_http(listener, Arc::new(server)).map_err(|error| format!("Ошибка HTTP-сервера: {error}"))
 }

@@ -80,6 +80,7 @@ crates/fixpack-core/
     neoforge.rs              # парсер META-INF/(neoforge.)mods.toml
     index.rs                 # поиск/чтение fixpack-index.json, кэш по SHA-1
     review.rs                # чтение/запись fixpack-overlaps-review/manual.json
+    fingerprint.rs           # дешёвый отпечаток входов анализа (mtime/size)
     sha1.rs                  # собственный потоковый SHA-1 для ключей кэша
   src/application.rs         # сценарии load_and_analyze*, save_ai_*, save_overlap_decision*
   src/lib.rs                 # публичные реэкспорты fixpack-core
@@ -124,7 +125,7 @@ pnpm install              # зависимости фронтенда
 pnpm tauri dev            # запуск приложения (Vite + Tauri)
 pnpm build                # tsc --noEmit + vite build
 cargo test -p fixpack-core
-cargo build -p fixpack-mcp
+cargo build --release -p fixpack-mcp # release-бинарь для реальной работы
 cargo test -p fixpack-mcp
 bash scripts/stage-mcp-sidecar.sh debug  # staged sidecar для Tauri externalBin
 cargo check -p fixpack    # проверка Tauri-оболочки
@@ -134,7 +135,11 @@ cargo fmt --all -- --check
 ```
 
 `pnpm dev` поднимает только Vite — без Tauri IPC анализ сборки работать не будет.
-Сборка бандла: `cargo tauri build`.
+Сборка бандла: `cargo tauri build`. В `Cargo.toml` dev-профиль частично оптимизирован
+(`opt-level = 1`, зависимости — `2`), чтобы `cargo tauri dev` и debug-sidecar были
+быстрее при сохранении быстрой пересборки; для реальной работы с MCP-сервером всё равно
+рекомендуется release-бинарь `target/release/fixpack-mcp` (подробности и замеры —
+в `docs/MCP.md`).
 
 ## Export-мод и индекс предметов
 
@@ -200,6 +205,11 @@ cd tools/fixpack-export
   curated-правила при совпадении по известным ID — `high`. Сигнатуры jar читают central
   directory и ключи `assets/*/lang/en_us.json` (до 64 ключей); `low` требует нескольких
   слабых сигналов, одиночный слабый отбрасывается. Эвристики не являются `Issue`.
+- Кэш анализа в памяти MCP-сервера инвалидируется по метаданным входов (размер и mtime
+  `mmc-pack.json`, jar-файлов, индекса, review/manual-файлов), а не по содержимому: правка
+  файла с сохранением размера и mtime (восстановление из бэкапа, `cp -p`) или изменение
+  только прав доступа могут не заметиться до следующей правки. Подробности —
+  `docs/MCP.md`.
 - Вердикты ИИ не кэшируются в app-cache: MCP-сервер сохраняет их в
   `fixpack-overlaps-review.json` рядом со сборкой (или в `config/fixpack/`), приложение
   перечитывает файл при открытии/обновлении. Ручные решения пользователя («одно и то же»,
