@@ -95,6 +95,7 @@ export interface ItemEntry {
   name: string;
   modId: string;
   tags: string[];
+  creativeTab?: string;
 }
 
 export interface ItemStackEntry {

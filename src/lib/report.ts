@@ -116,7 +116,13 @@ export function buildReport(analysis: PackAnalysis): Report {
   if (items.suggestedOverlaps.length === 0) {
     lines.push("Предложений ИИ нет.");
   } else {
-    for (const suggested of items.suggestedOverlaps.slice(0, MAX_REPORT_GROUPS)) {
+    const suggestedPairs = [...items.suggestedOverlaps].sort(
+      (a, b) =>
+        confidenceOrder[a.confidence] - confidenceOrder[b.confidence] ||
+        a.mods[0].modId.localeCompare(b.mods[0].modId) ||
+        (a.mods[1]?.modId ?? "").localeCompare(b.mods[1]?.modId ?? ""),
+    );
+    for (const suggested of suggestedPairs.slice(0, MAX_REPORT_GROUPS)) {
       const modNames = suggested.mods
         .map((mod) => `${mod.name} (\`${mod.modId}\`)`)
         .join(", ");

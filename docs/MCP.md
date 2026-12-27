@@ -97,7 +97,7 @@ staged-бинарник `src-tauri/binaries/fixpack-mcp-<target-triple>`: его
 | `clear_overlap_verdict` | `candidateId` | Удалить сохранённый вердикт ИИ кандидата. |
 | `suggest_overlap_pair` | `mods: [a, b]`, `verdict`, `reason`, `confidence?`, `category?` | Предложить пару двух разных существующих модов, которой нет среди кандидатов. |
 | `remove_suggested_pair` | `mods: [a, b]` | Удалить ранее предложенную пару (порядок модов не важен). |
-| `search_items` | `query?`, `modId?`, `tag?`, `limit?` | Поиск предметов в загруженном индексе (до 200 за вызов, по умолчанию 50). |
+| `search_items` | `query?`, `modId?`, `tag?`, `limit?` | Поиск предметов в загруженном индексе (до 200 за вызов, по умолчанию 50); у предметов может быть поле `creativeTab`. |
 | `get_item_recipes` | `itemId`, `limit?` | Рецепты, где предмет — выход (`asOutput`) или ингредиент (`asIngredient`). |
 
 В `tools/list` инструменты размечены MCP-аннотациями `readOnlyHint`/`destructiveHint`:

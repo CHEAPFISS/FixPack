@@ -69,6 +69,11 @@ public final class IndexWriter {
             json.append(",\n");
             field(json, 3, "tags");
             appendStringArray(json, item.tags(), 3);
+            if (item.creativeTab() != null) {
+                json.append(",\n");
+                field(json, 3, "creativeTab");
+                string(json, item.creativeTab());
+            }
             json.append("\n    }");
             if (index + 1 < document.items().size()) {
                 json.append(',');

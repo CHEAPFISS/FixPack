@@ -13,6 +13,8 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.item.CreativeModeTab;
+import net.minecraft.world.item.CreativeModeTabs;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.Ingredient;
@@ -28,7 +30,11 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -40,7 +46,7 @@ import java.util.concurrent.CompletableFuture;
 @Mod.EventBusSubscriber(modid = FixPackExport.MOD_ID)
 public final class FixPackExport {
     public static final String MOD_ID = "fixpack_export";
-    private static final String MOD_VERSION = "0.1.0";
+    private static final String MOD_VERSION = "0.2.0";
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final ExportCoordinator EXPORT = new ExportCoordinator("fixpack-export");
 
@@ -125,6 +131,7 @@ public final class FixPackExport {
     }
 
     private static IndexDocument buildDocument(MinecraftServer server) {
+        Map<ResourceLocation, String> creativeTabs = collectCreativeTabs(server);
         List<IndexItem> items = new ArrayList<>();
         for (Item item : BuiltInRegistries.ITEM) {
             ResourceLocation id = BuiltInRegistries.ITEM.getKey(item);
@@ -135,7 +142,8 @@ public final class FixPackExport {
                 id.toString(),
                 new ItemStack(item).getHoverName().getString(),
                 id.getNamespace(),
-                tags
+                tags,
+                creativeTabs.get(id)
             ));
         }
 
@@ -183,5 +191,48 @@ public final class FixPackExport {
             items,
             recipes
         );
+    }
+
+    /**
+     * Maps each item to the first creative tab (sorted by tab id) that shows
+     * it. Search/inventory tabs are ignored. Tab failures never break export.
+     */
+    private static Map<ResourceLocation, String> collectCreativeTabs(MinecraftServer server) {
+        Map<ResourceLocation, String> result = new HashMap<>();
+        try {
+            CreativeModeTabs.tryRebuildTabContents(
+                server.getWorldData().enabledFeatures(), true, server.registryAccess()
+            );
+            List<Map.Entry<String, CreativeModeTab>> tabs = new ArrayList<>();
+            for (CreativeModeTab tab : BuiltInRegistries.CREATIVE_MODE_TAB) {
+                ResourceLocation tabId = BuiltInRegistries.CREATIVE_MODE_TAB.getKey(tab);
+                if (tabId == null) {
+                    continue;
+                }
+                String key = tabId.toString();
+                if (key.equals("minecraft:search") || key.equals("minecraft:inventory")) {
+                    continue;
+                }
+                tabs.add(Map.entry(key, tab));
+            }
+            tabs.sort(Comparator.comparing(Map.Entry::getKey));
+            for (Map.Entry<String, CreativeModeTab> entry : tabs) {
+                Collection<ItemStack> displayItems = entry.getValue().getDisplayItems();
+                if (displayItems == null) {
+                    continue;
+                }
+                for (ItemStack stack : displayItems) {
+                    if (stack.isEmpty()) {
+                        continue;
+                    }
+                    ResourceLocation itemId = BuiltInRegistries.ITEM.getKey(stack.getItem());
+                    result.putIfAbsent(itemId, entry.getKey());
+                }
+            }
+        } catch (RuntimeException error) {
+            LOGGER.warn("FixPack export: failed to collect creative tabs, creativeTab omitted", error);
+            return Map.of();
+        }
+        return result;
     }
 }

@@ -30,6 +30,7 @@ export function ItemsTab({ items, modKeysById, onSelectMod, onPickIndex }: Items
   const [query, setQuery] = useState("");
   const [modFilter, setModFilter] = useState("");
   const [tagFilter, setTagFilter] = useState("");
+  const [tabFilter, setTabFilter] = useState("");
   const [limit, setLimit] = useState(MAX_ROWS);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
@@ -54,9 +55,25 @@ export function ItemsTab({ items, modKeysById, onSelectMod, onPickIndex }: Items
     return [...tags].sort((a, b) => a.localeCompare(b));
   }, [items.items]);
 
+  const tabIds = useMemo(() => {
+    const tabs = new Set<string>();
+    for (const item of items.items) {
+      if (item.creativeTab) {
+        tabs.add(item.creativeTab);
+      }
+    }
+    return [...tabs].sort((a, b) => a.localeCompare(b));
+  }, [items.items]);
+
+  useEffect(() => {
+    if (tabFilter && !tabIds.includes(tabFilter)) {
+      setTabFilter("");
+    }
+  }, [tabFilter, tabIds]);
+
   useEffect(() => {
     setLimit(MAX_ROWS);
-  }, [query, modFilter, tagFilter, items.items]);
+  }, [query, modFilter, tagFilter, tabFilter, items.items]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -67,16 +84,20 @@ export function ItemsTab({ items, modKeysById, onSelectMod, onPickIndex }: Items
       if (tagFilter && !item.tags.includes(tagFilter)) {
         return false;
       }
+      if (tabFilter && item.creativeTab !== tabFilter) {
+        return false;
+      }
       if (needle.length === 0) {
         return true;
       }
       return (
         item.name.toLowerCase().includes(needle) ||
         item.id.toLowerCase().includes(needle) ||
-        item.tags.some((tag) => tag.toLowerCase().includes(needle))
+        item.tags.some((tag) => tag.toLowerCase().includes(needle)) ||
+        (item.creativeTab ?? "").toLowerCase().includes(needle)
       );
     });
-  }, [items.items, query, modFilter, tagFilter]);
+  }, [items.items, query, modFilter, tagFilter, tabFilter]);
 
   const selected = selectedId
     ? (items.items.find((item) => item.id === selectedId) ?? null)
@@ -181,7 +202,7 @@ export function ItemsTab({ items, modKeysById, onSelectMod, onPickIndex }: Items
         <input
           className="search-input"
           type="search"
-          placeholder="Поиск по названию, ID или тегу…"
+          placeholder="Поиск по названию, ID, тегу или вкладке…"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
@@ -211,6 +232,21 @@ export function ItemsTab({ items, modKeysById, onSelectMod, onPickIndex }: Items
             </option>
           ))}
         </select>
+        {tabIds.length > 0 && (
+          <select
+            className="select-input"
+            aria-label="Фильтр по творческой вкладке"
+            value={tabFilter}
+            onChange={(event) => setTabFilter(event.target.value)}
+          >
+            <option value="">Все вкладки</option>
+            {tabIds.map((tab) => (
+              <option key={tab} value={tab}>
+                {tab}
+              </option>
+            ))}
+          </select>
+        )}
         <button type="button" className="btn" onClick={onPickIndex}>
           Другой индекс
         </button>
@@ -329,6 +365,12 @@ function ItemCard({
           )}
         </span>
       </div>
+      {item.creativeTab && (
+        <div className="detail-row">
+          <span>Творческая вкладка</span>
+          <span className="mono">{item.creativeTab}</span>
+        </div>
+      )}
       {item.tags.length > 0 && (
         <div className="item-section">
           <h4>Теги</h4>

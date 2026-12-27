@@ -1,7 +1,8 @@
 # FixPack Export
 
 Маленький мод для NeoForge, который выгружает компактный `fixpack-index.json`
-(предметы, рецепты, теги) для приложения FixPack. Никаких сетевых вызовов и телеметрии.
+(предметы, рецепты, теги и творческие вкладки) для приложения FixPack. Никаких сетевых
+вызовов и телеметрии.
 
 ## Сборка
 
@@ -22,8 +23,8 @@ cd tools/fixpack-export
 ./gradlew :neoforge-1.21.1:build     # только 1.21.1
 ./gradlew :neoforge-1.20.1:build     # только 1.20.1
 # jar-файлы:
-#   neoforge-1.21.1/build/libs/fixpack_export-0.1.0.jar
-#   neoforge-1.20.1/build/libs/fixpack_export-0.1.0.jar
+#   neoforge-1.21.1/build/libs/fixpack_export-0.2.0.jar
+#   neoforge-1.20.1/build/libs/fixpack_export-0.2.0.jar
 ```
 
 Если Gradle не находит установленный JDK (например, JDK лежит в нестандартном месте),
@@ -49,6 +50,10 @@ CI (`.github/workflows/ci.yml`, джоба `export-mod`) собирает оба
 
 - клиентский инстанс (Prism/MultiMC/CurseForge): `<game dir>/fixpack-index.json`;
 - выделенный сервер: `<game dir>/config/fixpack/fixpack-index.json`.
+
+Для каждого предмета записывается `creativeTab` — первая по алфавиту ID творческая вкладка
+(без `minecraft:search` и `minecraft:inventory`), где он показывается; если вкладки собрать
+не удалось, индекс пишется без этого поля и экспорт не падает.
 
 После этого откройте сборку в FixPack — вкладка «Предметы» подхватит файл
 (при необходимости пересоздайте индекс командой `/fixpack export` ещё раз).

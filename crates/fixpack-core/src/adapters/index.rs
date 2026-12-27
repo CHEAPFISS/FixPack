@@ -16,7 +16,7 @@ use crate::domain::items::{ItemEntry, ItemIndex, ItemStackEntry, RecipeEntry};
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 /// Upper bound for the export file; protects against OOM on a tampered/huge JSON.
 const MAX_INDEX_SIZE: u64 = 128 * 1024 * 1024;
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum IndexLoadError {
@@ -70,6 +70,8 @@ struct RawItem {
     mod_id: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     tags: Vec<String>,
+    #[serde(default)]
+    creative_tab: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,6 +279,7 @@ pub fn parse_index(content: &str) -> Result<ItemIndex, IndexLoadError> {
             name,
             mod_id,
             tags,
+            creative_tab: non_empty(raw_item.creative_tab),
         });
     }
 
@@ -379,8 +382,9 @@ mod tests {
               "loader": {"kind": "neoforge", "version": "21.1.268"},
               "generatedAt": "2026-12-20T10:00:00Z",
               "items": [
-                {"id": "create:shaft", "name": "Вал"},
+                {"id": "create:shaft", "name": "Вал", "creativeTab": "minecraft:building_blocks"},
                 {"id": "minecraft:stone", "name": "Камень", "tags": ["#minecraft:stone", "minecraft:stone"]},
+                {"id": "minecraft:air", "name": "Воздух", "creativeTab": "  "},
                 {"id": ""}
               ],
               "recipes": [
@@ -399,9 +403,15 @@ mod tests {
         assert_eq!(index.loader.as_deref(), Some("neoforge"));
         assert_eq!(index.loader_version.as_deref(), Some("21.1.268"));
         assert_eq!(index.generated_at.as_deref(), Some("2026-12-20T10:00:00Z"));
-        assert_eq!(index.items.len(), 2);
+        assert_eq!(index.items.len(), 3);
         assert_eq!(index.items[0].mod_id, "create");
+        assert_eq!(
+            index.items[0].creative_tab.as_deref(),
+            Some("minecraft:building_blocks")
+        );
         assert_eq!(index.items[1].tags, vec!["minecraft:stone"]);
+        assert_eq!(index.items[1].creative_tab, None);
+        assert_eq!(index.items[2].creative_tab, None);
         assert_eq!(index.recipes.len(), 1);
         assert_eq!(index.recipes[0].mod_id, "create");
         assert_eq!(index.recipes[0].outputs[0].count, 2);
@@ -464,7 +474,7 @@ mod tests {
     fn caches_parsed_index_by_content_sha1() {
         let temp = tempfile::tempdir().unwrap();
         let index_path = temp.path().join("fixpack-index.json");
-        let content = r#"{"schemaVersion":1,"items":[{"id":"m:a","name":"A"}]}"#;
+        let content = r#"{"schemaVersion":1,"items":[{"id":"m:a","name":"A","creativeTab":"minecraft:tools"}]}"#;
         fs::write(&index_path, content).unwrap();
         let cache_dir = temp.path().join("cache");
 
@@ -480,6 +490,10 @@ mod tests {
         fs::write(&cache_path, "broken").unwrap();
         let second = load_index_with_cache(&index_path, Some(&cache_dir)).unwrap();
         assert_eq!(second.items[0].id, "m:a");
+        assert_eq!(
+            second.items[0].creative_tab.as_deref(),
+            Some("minecraft:tools")
+        );
         assert!(fs::read_to_string(&cache_path)
             .unwrap()
             .contains("cacheVersion"));

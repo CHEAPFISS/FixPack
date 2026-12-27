@@ -23,6 +23,14 @@ interface OverlapsTabProps {
 }
 
 type ConfidenceFilter = "all" | OverlapConfidence;
+type SortMode = "confidence" | "name" | "decision";
+type DecisionFilter = "all" | "unresolved" | "resolved" | "manual";
+
+const CONFIDENCE_ORDER: Record<OverlapConfidence, number> = {
+  high: 0,
+  medium: 1,
+  low: 2,
+};
 
 const FILTERS: Array<{ id: ConfidenceFilter; label: string }> = [
   { id: "all", label: "Все" },
@@ -30,6 +38,23 @@ const FILTERS: Array<{ id: ConfidenceFilter; label: string }> = [
   { id: "medium", label: "Средняя" },
   { id: "low", label: "Низкая" },
 ];
+
+function matchesDecision(ai: AiVerdict | null, decision: DecisionFilter): boolean {
+  if (decision === "all") {
+    return true;
+  }
+  if (decision === "unresolved") {
+    return ai === null;
+  }
+  if (decision === "resolved") {
+    return ai !== null;
+  }
+  return ai?.source === "user";
+}
+
+function modNames(mods: Array<{ name: string }>): string {
+  return mods.map((mod) => mod.name).join(" и ");
+}
 
 const VERDICT_LABELS: Record<ReviewVerdict, string> = {
   same_function: "одно и то же",
@@ -71,6 +96,8 @@ export function OverlapsTab({
 }: OverlapsTabProps) {
   const [filter, setFilter] = useState<ConfidenceFilter>("all");
   const [category, setCategory] = useState("");
+  const [decision, setDecision] = useState<DecisionFilter>("all");
+  const [sort, setSort] = useState<SortMode>("confidence");
   const [showRejected, setShowRejected] = useState(false);
   const [pendingCandidate, setPendingCandidate] = useState<string | null>(null);
 
@@ -103,29 +130,81 @@ export function OverlapsTab({
 
   const filtered = useMemo(
     () =>
-      overlaps.filter(
-        (overlap) =>
-          (filter === "all" || overlap.confidence === filter) &&
-          (category === "" || overlap.category === category) &&
-          (showRejected || !isRejected(overlap.ai)),
-      ),
-    [overlaps, filter, category, showRejected],
+      overlaps
+        .filter(
+          (overlap) =>
+            (filter === "all" || overlap.confidence === filter) &&
+            (category === "" || overlap.category === category) &&
+            matchesDecision(overlap.ai, decision) &&
+            (showRejected || !isRejected(overlap.ai)),
+        )
+        .sort((a, b) => {
+          if (sort === "name") {
+            return (
+              a.label.localeCompare(b.label, "ru") ||
+              a.category.localeCompare(b.category)
+            );
+          }
+          if (sort === "decision") {
+            const unresolved = Number(a.ai !== null) - Number(b.ai !== null);
+            if (unresolved !== 0) {
+              return unresolved;
+            }
+          }
+          return (
+            CONFIDENCE_ORDER[a.confidence] - CONFIDENCE_ORDER[b.confidence] ||
+            a.label.localeCompare(b.label, "ru") ||
+            a.category.localeCompare(b.category)
+          );
+        }),
+    [overlaps, filter, category, decision, sort, showRejected],
   );
 
   const filteredSimilarities = useMemo(
     () =>
-      indexSimilarities.filter(
-        (similarity) =>
-          (filter === "all" || similarity.confidence === filter) &&
-          (showRejected || !isRejected(similarity.ai)),
-      ),
-    [indexSimilarities, filter, showRejected],
+      indexSimilarities
+        .filter(
+          (similarity) =>
+            (filter === "all" || similarity.confidence === filter) &&
+            matchesDecision(similarity.ai, decision) &&
+            (showRejected || !isRejected(similarity.ai)),
+        )
+        .sort((a, b) => {
+          const names = modNames(a.mods).localeCompare(modNames(b.mods), "ru");
+          if (sort === "name") {
+            return names;
+          }
+          if (sort === "decision") {
+            const unresolved = Number(a.ai !== null) - Number(b.ai !== null);
+            if (unresolved !== 0) {
+              return unresolved;
+            }
+          }
+          return (
+            CONFIDENCE_ORDER[a.confidence] - CONFIDENCE_ORDER[b.confidence] ||
+            b.score - a.score ||
+            names
+          );
+        }),
+    [indexSimilarities, filter, decision, sort, showRejected],
   );
 
   const filteredSuggested = useMemo(
     () =>
-      suggestedOverlaps.filter((item) => filter === "all" || item.confidence === filter),
-    [suggestedOverlaps, filter],
+      suggestedOverlaps
+        .filter(
+          (item) =>
+            (filter === "all" || item.confidence === filter) &&
+            (decision === "all" || decision === "unresolved"),
+        )
+        .sort((a, b) => {
+          const names = modNames(a.mods).localeCompare(modNames(b.mods), "ru");
+          if (sort === "name") {
+            return names;
+          }
+          return CONFIDENCE_ORDER[a.confidence] - CONFIDENCE_ORDER[b.confidence] || names;
+        }),
+    [suggestedOverlaps, filter, decision, sort],
   );
 
   const showSimilarities = category === "" && filteredSimilarities.length > 0;
@@ -185,6 +264,27 @@ export function OverlapsTab({
             ))}
           </select>
         )}
+        <select
+          className="select-input"
+          aria-label="Фильтр по решению"
+          value={decision}
+          onChange={(event) => setDecision(event.target.value as DecisionFilter)}
+        >
+          <option value="all">Все решения</option>
+          <option value="unresolved">Без решения</option>
+          <option value="resolved">С решением</option>
+          <option value="manual">Решение пользователя</option>
+        </select>
+        <select
+          className="select-input"
+          aria-label="Сортировка повторов"
+          value={sort}
+          onChange={(event) => setSort(event.target.value as SortMode)}
+        >
+          <option value="confidence">Сначала уверенные</option>
+          <option value="name">По названию</option>
+          <option value="decision">Сначала без решения</option>
+        </select>
       </div>
       <div className="muted overlap-section-note overlap-mcp-hint">
         Вердикты ИИ приходят через MCP-сервер <span className="mono">fixpack-mcp</span>: запустите

@@ -16,6 +16,8 @@ pub struct ItemEntry {
     pub name: String,
     pub mod_id: String,
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creative_tab: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1342,6 +1344,7 @@ mod tests {
             name: name.to_string(),
             mod_id: mod_id.to_string(),
             tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            creative_tab: None,
         }
     }
 
