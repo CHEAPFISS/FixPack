@@ -94,20 +94,20 @@ staged-бинарник `src-tauri/binaries/fixpack-mcp-<target-triple>`: его
 | `list_issues` | `severity?`, `kind?`, `modId?`, `limit?` (20, до 200), `offset?` | Проблемы анализа с фильтрами по важности (`error`/`warning`), типу (`missingDependency`, `versionMismatch`, `incompatible`, `discouraged`, `duplicateModId`, `loaderMismatch`, `unidentifiedJar`, `unreadableJar`), моду и пагинацией. |
 | `list_mods` | `query?`, `limit?` (50, до 200), `offset?` | Краткий список модов: массивы по `fields` = `modId`, `name`, `version`, `status`, `dependencies` (число зависимостей); фильтр `query` по `modId`/названию/описанию. Полный мод — `get_mod`. |
 | `get_mod` | `modId` | Мод по `modId` или ключу узла: метаданные, зависимости, связанные проблемы. |
-| `list_overlap_candidates` | `source?` (`all`/`rule`/`index`), `decision?` (`all`/`unresolved`/`resolved`), `modId?`, `limit?` (20, до 200), `offset?` | Краткие кандидаты `candidates`: `candidateId` (`rule:<category>` / `index:<a>:<b>`), `confidence`, `mods` (список modId), `verdict`, `verdictSource`, для `index` — `score`; `decision` фильтрует по наличию вердикта. Плюс `suggestedPairs`. Причины, метка категории и сигналы — через `get_overlap_candidate`. |
+| `list_overlap_candidates` | `source?` (`all`/`rule`/`index`), `decision?` (`all`/`unresolved`/`resolved`), `modId?`, `limit?` (20, до 200), `offset?` | Краткие кандидаты `candidates`: `candidateId` (`rule:<category>` / `index:<a>:<b>`), `confidence`, `mods` (список modId), `verdict`, `verdictSource`, для `index` — `score`; `decision` фильтрует по наличию вердикта. `suggestedPairs` возвращаются только при `source=all` и `decision` не `unresolved` (у предложенной пары всегда есть вердикт). Причины, метка категории и сигналы — через `get_overlap_candidate`. |
 | `get_overlap_candidate` | `candidateId` | Детали одного кандидата: причина, общие сигналы (`sharedTags`, `sharedItemTokens`, `sharedRecipeTokens`), полный вердикт, `rejectedByAi`, `overriddenByUser`. Поддерживает `rule:…`, `index:…` и `suggested:<a>:<b>`. |
 | `set_overlap_verdict` | `candidateId`, `verdict`, `reason`, `confidence?`, `category?` | Сохранить/заменить вердикт ИИ для существующего кандидата. |
 | `set_overlap_verdicts` | `verdicts: [{ candidateId, verdict, reason, confidence?, category? }]` (1–200) | Пакетно сохранить вердикты за одну атомарную запись файла и без повторного анализа сборки. Повторяющиеся кандидаты в пакете отклоняются до записи. |
 | `clear_overlap_verdict` | `candidateId` | Удалить сохранённый вердикт ИИ кандидата. |
 | `suggest_overlap_pair` | `mods: [a, b]`, `verdict`, `reason`, `confidence?`, `category?` | Предложить пару двух разных существующих модов, которой нет среди кандидатов. |
 | `remove_suggested_pair` | `mods: [a, b]` | Удалить ранее предложенную пару (порядок модов не важен). |
-| `search_items` | `query?`, `modId?`, `tag?`, `creativeTab?`, `limit?` (20, до 200) | Поиск предметов в загруженном индексе; `query` ищет по `id`/названию/тегу/`creativeTab`, `creativeTab` — точный фильтр по творческой вкладке. Предметы отдаются краткими полями `id`, `name`, `modId`, `tags`, `creativeTab?`. |
+| `search_items` | `query?`, `modId?`, `tag?`, `creativeTab?`, `limit?` (20, до 200), `offset?` | Поиск предметов в загруженном индексе; `query` ищет по `id`/названию/тегу/`creativeTab`, `creativeTab` — точный фильтр по творческой вкладке. Предметы отдаются краткими полями `id`, `name`, `modId`, `tags`, `creativeTab?`, с пагинацией `limit`/`offset`. |
 | `get_item_recipes` | `itemId`, `limit?` (20, до 200) | Рецепты, где предмет — выход (`asOutput`) или ингредиент (`asIngredient`); рецепты краткие: `id`, `recipeType`, `outputs: [{ item, count }]`, `ingredients`. |
 
 В `tools/list` инструменты размечены MCP-аннотациями `readOnlyHint`/`destructiveHint`:
 чтение сборки помечено `readOnlyHint: true`, изменение файла вердиктов
 (`set_overlap_verdict`, `set_overlap_verdicts`, `clear_overlap_verdict`,
-`remove_suggested_pair`) — `destructiveHint: true`.
+`suggest_overlap_pair`, `remove_suggested_pair`) — `destructiveHint: true`.
 
 Вердикты: `same_function` (одно и то же), `different` (не одно и то же),
 `compatible_addition` (совместимое дополнение). `confidence`: `high`, `medium` или `low`.
@@ -116,7 +116,8 @@ staged-бинарник `src-tauri/binaries/fixpack-mcp-<target-triple>`: его
 Проверки при сохранении:
 
 - `candidateId` должен существовать в текущем анализе (`rule:…` или `index:…` в любом
-  порядке модов); `index:`-ID нормализуется к отсортированному виду.
+  порядке модов, регистр modId в `index:`-ID не важен); `index:`-ID нормализуется к
+  отсортированному виду и возвращается в ответах в канонической форме.
 - `mods` в `suggest_overlap_pair`/`remove_suggested_pair` — ровно два разных непустых
   `modId`; для предложения оба мода должны быть в сборке.
 - `reason` обязателен и не может быть пустым.
@@ -125,8 +126,9 @@ staged-бинарник `src-tauri/binaries/fixpack-mcp-<target-triple>`: его
 - Ответ `set_overlap_verdict`/`clear_overlap_verdict` содержит `effective` — итоговый
   вердикт с учётом приоритета ручных решений (`source: "ai"` или `"user"`) и
   `overriddenByUser`. `set_overlap_verdicts` возвращает `saved` и `results` (по одному
-  `effective`/`overriddenByUser` на кандидата); пакет валидируется целиком до записи, при
-  ошибке файл не меняется. Ручные решения пользователя из UI сервер не перезаписывает.
+  `effective`/`overriddenByUser` на кандидата) в каноническом виде `candidateId`; пакет
+  валидируется целиком до записи, при ошибке файл не меняется. Ручные решения
+  пользователя из UI сервер не перезаписывает.
 - `search_items`/`get_item_recipes` без загруженного индекса возвращают ошибку с
   объяснением; ошибки самого индекса не ломают открытие сборки и видны в обзоре.
 

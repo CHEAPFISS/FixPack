@@ -124,6 +124,7 @@ pub fn canonical_candidate_id(candidate_id: &str) -> Option<String> {
 
 const AI_UNKNOWN_WARNING_PREFIX: &str = "Вердикты ИИ для неизвестных кандидатов";
 const AI_SUGGESTED_WARNING_PREFIX: &str = "Предложенная ИИ пара пропущена";
+const AI_REVIEW_PARSE_WARNING_PREFIX: &str = "Запись ";
 
 /// Attaches AI verdicts to rule/Jaccard candidates and resolves suggested pairs.
 /// Unknown candidates, undocumented mod ids and repeated suggested mods are
@@ -240,6 +241,7 @@ pub fn reapply_review(
     view.review_warnings.retain(|warning| {
         !warning.starts_with(AI_UNKNOWN_WARNING_PREFIX)
             && !warning.starts_with(AI_SUGGESTED_WARNING_PREFIX)
+            && !warning.starts_with(AI_REVIEW_PARSE_WARNING_PREFIX)
     });
     apply_review(view, mods, review)
 }
@@ -331,7 +333,8 @@ fn similarity_matches(similarity: &IndexSimilarity, first: &str, second: &str) -
         return false;
     };
     let (a, b) = (left.mod_id.as_str(), right.mod_id.as_str());
-    (a == first && b == second) || (a == second && b == first)
+    (a.eq_ignore_ascii_case(first) && b.eq_ignore_ascii_case(second))
+        || (a.eq_ignore_ascii_case(second) && b.eq_ignore_ascii_case(first))
 }
 
 /// Whether `candidate_id` refers to a candidate currently present in the view:

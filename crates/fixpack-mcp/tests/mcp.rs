@@ -667,6 +667,15 @@ fn mcp_pagination_filters_issues_and_batch_verdicts() {
         json!({ "kind": "unreadableJar" }),
     ));
     assert_eq!(none["total"], 0);
+    let issues_page = tool_json(&call_tool(
+        &server,
+        24,
+        "list_issues",
+        json!({ "limit": 1, "offset": 1 }),
+    ));
+    assert_eq!(issues_page["total"], 1);
+    assert_eq!(issues_page["count"], 0);
+    assert_eq!(issues_page["offset"], 1);
     let invalid_kind = tool_error(&call_tool(
         &server,
         5,
@@ -720,7 +729,7 @@ fn mcp_pagination_filters_issues_and_batch_verdicts() {
         "set_overlap_verdicts",
         json!({
             "verdicts": [
-                { "candidateId": "index:alpha:beta", "verdict": "different", "reason": "разные моды" },
+                { "candidateId": "index:beta:alpha", "verdict": "different", "reason": "разные моды" },
                 { "candidateId": "index:alpha:gamma", "verdict": "same_function", "reason": "одинаковые предметы", "confidence": "high" }
             ]
         }),
@@ -728,6 +737,7 @@ fn mcp_pagination_filters_issues_and_batch_verdicts() {
     assert_eq!(batch["ok"], true);
     assert_eq!(batch["saved"], 2);
     assert_eq!(batch["results"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["results"][0]["candidateId"], "index:alpha:beta");
     assert_eq!(batch["results"][0]["effective"]["verdict"], "different");
     assert_eq!(batch["results"][1]["effective"]["confidence"], "high");
     let unresolved = tool_json(&call_tool(
@@ -761,17 +771,24 @@ fn mcp_pagination_filters_issues_and_batch_verdicts() {
         }),
     ));
     assert!(duplicate.contains("повторяется"));
+    let review_file = instance.join("config/fixpack/fixpack-overlaps-review.json");
+    let before_failed_batch = fs::read_to_string(&review_file).unwrap();
     let unknown = tool_error(&call_tool(
         &server,
         13,
         "set_overlap_verdicts",
         json!({
             "verdicts": [
+                { "candidateId": "index:beta:gamma", "verdict": "different", "reason": "ок" },
                 { "candidateId": "index:alpha:missing", "verdict": "different", "reason": "a" }
             ]
         }),
     ));
     assert!(unknown.contains("неизвестный кандидат"));
+    assert_eq!(
+        fs::read_to_string(&review_file).unwrap(),
+        before_failed_batch
+    );
     let empty = tool_error(&call_tool(
         &server,
         14,
@@ -784,7 +801,7 @@ fn mcp_pagination_filters_issues_and_batch_verdicts() {
         &server,
         15,
         "clear_overlap_verdict",
-        json!({ "candidateId": "index:alpha:beta" }),
+        json!({ "candidateId": "index:Alpha:Beta" }),
     ));
     assert!(cleared["effective"].is_null());
     let resolved_after = tool_json(&call_tool(
@@ -814,6 +831,22 @@ fn mcp_pagination_filters_issues_and_batch_verdicts() {
         json!({ "creativeTab": "missing:tab" }),
     ));
     assert_eq!(empty_items["total"], 0);
+    let first_item = tool_json(&call_tool(
+        &server,
+        22,
+        "search_items",
+        json!({ "creativeTab": "gamma:metals", "limit": 1, "offset": 0 }),
+    ));
+    let second_item = tool_json(&call_tool(
+        &server,
+        23,
+        "search_items",
+        json!({ "creativeTab": "gamma:metals", "limit": 1, "offset": 1 }),
+    ));
+    assert_eq!(first_item["total"], 2);
+    assert_eq!(first_item["count"], 1);
+    assert_eq!(second_item["count"], 1);
+    assert_ne!(first_item["items"][0]["id"], second_item["items"][0]["id"]);
     let search = tool_json(&call_tool(
         &server,
         19,
@@ -837,6 +870,45 @@ fn mcp_pagination_filters_issues_and_batch_verdicts() {
         json!({ "itemId": "gamma:copper_ingot" }),
     ));
     assert_eq!(ingredient["asIngredient"]["total"], 1);
+
+    let suggested = tool_json(&call_tool(
+        &server,
+        25,
+        "suggest_overlap_pair",
+        json!({
+            "mods": ["broken", "gamma"],
+            "verdict": "same_function",
+            "reason": "тестовая пара"
+        }),
+    ));
+    assert_eq!(suggested["ok"], true);
+    let with_suggested = tool_json(&call_tool(
+        &server,
+        26,
+        "list_overlap_candidates",
+        json!({ "decision": "resolved" }),
+    ));
+    assert_eq!(
+        with_suggested["suggestedPairs"].as_array().unwrap().len(),
+        1
+    );
+    let rule_only = tool_json(&call_tool(
+        &server,
+        27,
+        "list_overlap_candidates",
+        json!({ "source": "rule" }),
+    ));
+    assert!(rule_only["suggestedPairs"].as_array().unwrap().is_empty());
+    let unresolved_only = tool_json(&call_tool(
+        &server,
+        28,
+        "list_overlap_candidates",
+        json!({ "decision": "unresolved" }),
+    ));
+    assert!(unresolved_only["suggestedPairs"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }
 
 fn http_request(address: std::net::SocketAddr, request: &str) -> (String, String) {

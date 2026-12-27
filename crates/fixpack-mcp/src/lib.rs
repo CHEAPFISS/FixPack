@@ -46,7 +46,7 @@ const MAX_BATCH_VERDICTS: usize = 200;
 const MAX_LIST_LIMIT: usize = 200;
 const MOD_LIST_FIELDS: &[&str] = &["modId", "name", "version", "status", "dependencies"];
 
-const INSTRUCTIONS: &str = "FixPack MCP server. Ответы инструментов — компактный JSON; списки поддерживают limit/offset. Откройте сборку через open_pack (или запустите сервер с --pack), затем изучите get_pack_overview (счётчики проблем и топ), list_issues, list_mods, list_overlap_candidates с decision=unresolved и данные индекса (search_items, get_item_recipes). Детали кандидата (сигналы, причина, вердикт) — через get_overlap_candidate, полный мод — через get_mod. Сохраняйте вердикты пакетно через set_overlap_verdicts (same_function, different или compatible_addition) с обоснованием reason. Пары, которых не было среди кандидатов, добавляйте через suggest_overlap_pair; уже сохранённые решения можно убрать через clear_overlap_verdict и remove_suggested_pair. Ручные решения пользователя имеют приоритет и не перезаписываются.";
+const INSTRUCTIONS: &str = "FixPack MCP server. Ответы инструментов — компактный JSON; списки (list_issues, list_mods, list_overlap_candidates, search_items) поддерживают limit/offset. Откройте сборку через open_pack (или запустите сервер с --pack), затем изучите get_pack_overview (счётчики проблем и топ), list_issues, list_mods, list_overlap_candidates с decision=unresolved и данные индекса (search_items, get_item_recipes). Детали кандидата (сигналы, причина, вердикт) — через get_overlap_candidate, полный мод — через get_mod. Сохраняйте вердикты пакетно через set_overlap_verdicts (same_function, different или compatible_addition) с обоснованием reason. Пары, которых не было среди кандидатов, добавляйте через suggest_overlap_pair; уже сохранённые решения можно убрать через clear_overlap_verdict и remove_suggested_pair. Ручные решения пользователя имеют приоритет и не перезаписываются.";
 
 #[derive(Debug, Clone)]
 struct PackContext {
@@ -231,7 +231,11 @@ impl McpServer {
         let fingerprint = self.fingerprint_for(&context);
         let current = match self.cached_analysis(&context, &fingerprint) {
             Some(analysis) => analysis,
-            None => Arc::new(self.analyze_context(&context)?),
+            None => {
+                let analysis = Arc::new(self.analyze_context(&context)?);
+                self.store_cache(&context, fingerprint.clone(), &analysis);
+                analysis
+            }
         };
         let analysis = Arc::new(mutate(&context, &current)?);
         let fingerprint = self.fingerprint_for(&context);
@@ -583,12 +587,16 @@ impl McpServer {
             }
         }
         let page: Vec<_> = matched.iter().skip(offset).take(limit).cloned().collect();
-        let suggested: Vec<_> = items
-            .suggested_overlaps
-            .iter()
-            .filter(|pair| mod_matches(&pair.mods))
-            .map(brief_suggested_pair)
-            .collect();
+        let suggested: Vec<_> = if source == "all" && decision != "unresolved" {
+            items
+                .suggested_overlaps
+                .iter()
+                .filter(|pair| mod_matches(&pair.mods))
+                .map(brief_suggested_pair)
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(json!({
             "total": matched.len(),
             "count": page.len(),
@@ -822,13 +830,14 @@ impl McpServer {
         let tag_filter = optional_str(args, "tag")?;
         let creative_tab_filter = optional_str(args, "creativeTab")?;
         let limit = arg_limit(args, DEFAULT_SEARCH_ITEMS_LIMIT)?;
+        let offset = arg_offset(args)?;
         let analysis = self.analysis()?;
         let items = &analysis.items;
         if !items.available {
             return Err(index_unavailable(items));
         }
         let mut total = 0usize;
-        let mut matches = Vec::new();
+        let mut matched_items = Vec::new();
         for item in &items.items {
             let query_matches = match &query {
                 None => true,
@@ -860,15 +869,20 @@ impl McpServer {
             });
             if query_matches && mod_matches && tag_matches && tab_matches {
                 total += 1;
-                if matches.len() < limit {
-                    matches.push(brief_item(item));
-                }
+                matched_items.push(item);
             }
         }
+        let matches: Vec<_> = matched_items
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(brief_item)
+            .collect();
         Ok(json!({
             "total": total,
             "count": matches.len(),
             "limit": limit,
+            "offset": offset,
             "items": matches
         }))
     }
@@ -1042,8 +1056,11 @@ fn brief_recipe(recipe: &RecipeEntry) -> Value {
 }
 
 fn parse_verdict_entry(value: &Value) -> Result<ReviewEntry, String> {
+    let raw_id = arg_str(value, "candidateId")?;
+    let candidate_id = canonical_candidate_id(&raw_id)
+        .ok_or_else(|| format!("Некорректный ID кандидата «{raw_id}»"))?;
     Ok(ReviewEntry {
-        candidate_id: arg_str(value, "candidateId")?,
+        candidate_id,
         verdict: arg_verdict(value, "verdict")?,
         reason: arg_str(value, "reason")?,
         confidence: parse_confidence(optional_str(value, "confidence")?)?,
@@ -1499,7 +1516,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "suggest_overlap_pair",
-            "annotations": {"readOnlyHint": false, "destructiveHint": false},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true},
             "description": "Предложить пару модов, которой не было среди кандидатов. Оба modId должны существовать в сборке; verdict только same_function или compatible_addition.",
             "inputSchema": {
                 "type": "object",
@@ -1575,6 +1592,11 @@ fn tool_definitions() -> Vec<Value> {
                         "minimum": 1,
                         "maximum": 200,
                         "description": "Максимум предметов (по умолчанию 20)"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Смещение в отсортированном списке совпадений"
                     }
                 }
             }

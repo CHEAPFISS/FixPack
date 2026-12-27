@@ -22,10 +22,12 @@ MCP client (ИИ)    ──stdio/HTTP──▶  crates/fixpack-mcp/  ──▶  
   доменные типы и типизированные ошибки адаптеров (`PackLoadError`, `JarError`,
   `IndexLoadError`, `ReviewError`). Бизнес-правил здесь нет.
 - `crates/fixpack-core/src/application.rs` — сценарии (`load_and_analyze*`,
-  `save_ai_verdict_with_options`, `clear_ai_verdict_with_options`,
-  `save_ai_suggested_pair_with_options`, `remove_ai_suggested_pair_with_options`,
-  `save_overlap_decision*`) и маппинг ошибок адаптеров в `ImportError`. Оркестрация без
-  собственных правил анализа.
+  `save_ai_verdict*`/`clear_ai_verdict*`/`save_ai_suggested_pair*`/
+  `remove_ai_suggested_pair*` в вариантах `*_with_options` и `*_with_analysis`,
+  `save_overlap_decision*`) и маппинг ошибок адаптеров в `ImportError`. Варианты
+  `*_with_analysis` применяют review к переданному `PackAnalysis` через
+  `reapply_review` без повторного чтения jar/индекса. Оркестрация без собственных правил
+  анализа.
 - `crates/fixpack-mcp/src/` — транспортная оболочка MCP: JSON-RPC 2.0 диспетчер,
   инструменты, stdio и запасной HTTP-транспорт, а также кэш последнего `PackAnalysis` по
   отпечатку входов из `fixpack-core`. Вызывает только сценарии `fixpack-core`
@@ -183,19 +185,21 @@ MCP client (ИИ)    ──stdio/HTTP──▶  crates/fixpack-mcp/  ──▶  
 - **Кэш анализа в MCP.** `McpServer` хранит последний `Arc<PackAnalysis>` и перед
   использованием сверяет `analysis_input_fingerprint` с путём индекса из `resolve_index_file` (дешёвые метаданные
   файлов). Read-only инструменты при совпадении отпечатка отвечают из кэша; сохранение
-  вердиктов/пар выполняется под `work`-мьютексом и сразу обновляет кэш. Блокировка
+  вердиктов/пар выполняется под `work`-мьютексом против закэшированного анализа (через
+  `*_with_analysis`, без повторного чтения jar/индекса) и сразу обновляет кэш новым
+  отпечатком. Блокировка
   состояния не удерживается во время анализа/записи, поэтому `ping`, `tools/list`,
   `initialize` и ошибки неизвестных методов не ждут тяжёлый вызов; `--pack` в CLI только
   проверяет пути и прогревается лениво при первом инструменте.
 - **Хранение вердиктов ИИ.** MCP-сервер (`crates/fixpack-mcp`) вызывает сценарии
-  `save_ai_verdict_with_options`/`clear_ai_verdict_with_options`/
-  `save_ai_suggested_pair_with_options`/`remove_ai_suggested_pair_with_options` из
+  `save_ai_verdicts_with_analysis`/`clear_ai_verdict_with_analysis`/
+  `save_ai_suggested_pair_with_analysis`/`remove_ai_suggested_pair_with_analysis` из
   `application.rs`. Они валидируют `candidateId` по текущему анализу
   (`candidate_exists`), `modId` для `suggestedPairs` (два разных существующих мода, пары
   нет среди кандидатов), запрещают `different` в `suggestedPairs` и пустое обоснование.
-  `adapters/review.rs::save_ai_verdict`/`save_suggested_pair`/`save_manual_decision`
-  нормализуют `rule:`/`index:`-ID (включая сортировку модов), проверяют формат/лимиты,
-  заменяют запись с тем же ID/парой, сортируют список и пишут
+  `adapters/review.rs::save_ai_verdicts` (пакет, одна запись)/`save_suggested_pair`/
+  `save_manual_decision` нормализуют `rule:`/`index:`-ID (включая сортировку модов),
+  проверяют формат/лимиты, заменяют запись с тем же ID/парой, сортируют список и пишут
   `fixpack-overlaps-review.json` атомарно (`.json.tmp` + rename): существующий файл
   выбирается `find_review_file`, иначе — `config/fixpack/fixpack-overlaps-review.json`
   (для папки `mods` — в `config/fixpack/` рядом с ней). Файл с битыми записями не

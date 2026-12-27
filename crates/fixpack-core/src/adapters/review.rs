@@ -352,8 +352,9 @@ pub fn save_ai_verdicts(
     let (path, mut review) = load_or_empty_review(pack_path)?;
     for entry in prepared {
         review.reviews.retain(|existing| {
-            canonical_candidate_id(&existing.candidate_id).as_deref()
-                != Some(entry.candidate_id.as_str())
+            canonical_candidate_id(&existing.candidate_id)
+                .as_deref()
+                .is_none_or(|id| !id.eq_ignore_ascii_case(&entry.candidate_id))
         });
         review.reviews.push(entry);
     }
@@ -395,7 +396,9 @@ pub fn remove_ai_verdict(pack_path: &Path, candidate_id: &str) -> Result<bool, R
     let mut review = load_editable_review(&path)?;
     let before = review.reviews.len();
     review.reviews.retain(|entry| {
-        canonical_candidate_id(&entry.candidate_id).as_deref() != Some(candidate_id.as_str())
+        canonical_candidate_id(&entry.candidate_id)
+            .as_deref()
+            .is_none_or(|id| !id.eq_ignore_ascii_case(&candidate_id))
     });
     if review.reviews.len() == before {
         return Ok(false);
