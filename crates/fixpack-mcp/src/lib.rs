@@ -14,15 +14,20 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use fixpack_core::domain::analysis::PackAnalysis;
-use fixpack_core::domain::items::{ItemIndexView, ModRef, OverlapConfidence};
+use fixpack_core::domain::analysis::{ModNode, PackAnalysis};
+use fixpack_core::domain::issue::{Issue, IssueKind, Severity};
+use fixpack_core::domain::items::{
+    FunctionalOverlap, IndexSimilarity, ItemEntry, ItemIndexView, ModRef, OverlapConfidence,
+    RecipeEntry,
+};
 use fixpack_core::domain::overlap_review::{
-    find_verdict, index_candidate_id, rule_candidate_id, ReviewVerdict, VerdictSource,
+    canonical_candidate_id, find_verdict, index_candidate_id, rule_candidate_id, AiVerdict,
+    ReviewEntry, ReviewVerdict, SuggestedOverlap, VerdictSource,
 };
 use fixpack_core::{
-    analysis_input_fingerprint, clear_ai_verdict_with_options, load_and_analyze_with_options,
-    remove_ai_suggested_pair_with_options, save_ai_suggested_pair_with_options,
-    save_ai_verdict_with_options, LoadOptions,
+    analysis_input_fingerprint, clear_ai_verdict_with_analysis, load_and_analyze_with_options,
+    remove_ai_suggested_pair_with_analysis, save_ai_suggested_pair_with_analysis,
+    save_ai_verdicts_with_analysis, LoadOptions,
 };
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -30,8 +35,18 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 const MAX_HTTP_BODY: usize = 4 * 1024 * 1024;
 const MAX_HTTP_HEADER_LINE: usize = 16 * 1024;
 const MAX_HTTP_HEADER_TOTAL: usize = 64 * 1024;
+const DEFAULT_LIST_MODS_LIMIT: usize = 50;
+const DEFAULT_LIST_CANDIDATES_LIMIT: usize = 20;
+const DEFAULT_SEARCH_ITEMS_LIMIT: usize = 20;
+const DEFAULT_RECIPES_LIMIT: usize = 20;
+const DEFAULT_LIST_ISSUES_LIMIT: usize = 20;
+const DEFAULT_OVERVIEW_ISSUES: usize = 5;
+const MAX_OVERVIEW_ISSUES: usize = 20;
+const MAX_BATCH_VERDICTS: usize = 200;
+const MAX_LIST_LIMIT: usize = 200;
+const MOD_LIST_FIELDS: &[&str] = &["modId", "name", "version", "status", "dependencies"];
 
-const INSTRUCTIONS: &str = "FixPack MCP server. Откройте сборку через open_pack (или запустите сервер с --pack), затем изучите get_pack_overview, list_mods, list_overlap_candidates и данные индекса (search_items, get_item_recipes). Для каждого кандидата сохраните вердикт через set_overlap_verdict (same_function, different или compatible_addition) с обоснованием reason. Пары, которых не было среди кандидатов, добавляйте через suggest_overlap_pair; уже сохранённые решения можно убрать через clear_overlap_verdict и remove_suggested_pair. Ручные решения пользователя имеют приоритет и не перезаписываются.";
+const INSTRUCTIONS: &str = "FixPack MCP server. Ответы инструментов — компактный JSON; списки поддерживают limit/offset. Откройте сборку через open_pack (или запустите сервер с --pack), затем изучите get_pack_overview (счётчики проблем и топ), list_issues, list_mods, list_overlap_candidates с decision=unresolved и данные индекса (search_items, get_item_recipes). Детали кандидата (сигналы, причина, вердикт) — через get_overlap_candidate, полный мод — через get_mod. Сохраняйте вердикты пакетно через set_overlap_verdicts (same_function, different или compatible_addition) с обоснованием reason. Пары, которых не было среди кандидатов, добавляйте через suggest_overlap_pair; уже сохранённые решения можно убрать через clear_overlap_verdict и remove_suggested_pair. Ручные решения пользователя имеют приоритет и не перезаписываются.";
 
 #[derive(Debug, Clone)]
 struct PackContext {
@@ -204,13 +219,21 @@ impl McpServer {
         Ok(analysis)
     }
 
+    /// Runs a mutation against the cached analysis (loading it once if the
+    /// cache is cold) so verdict changes never re-read jars or the index more
+    /// than once per external input change.
     fn mutate_analysis<F>(&self, mutate: F) -> Result<Arc<PackAnalysis>, String>
     where
-        F: FnOnce(&PackContext) -> Result<PackAnalysis, String>,
+        F: FnOnce(&PackContext, &PackAnalysis) -> Result<PackAnalysis, String>,
     {
         let _work = self.lock_work();
         let context = self.current_context()?;
-        let analysis = Arc::new(mutate(&context)?);
+        let fingerprint = self.fingerprint_for(&context);
+        let current = match self.cached_analysis(&context, &fingerprint) {
+            Some(analysis) => analysis,
+            None => Arc::new(self.analyze_context(&context)?),
+        };
+        let analysis = Arc::new(mutate(&context, &current)?);
         let fingerprint = self.fingerprint_for(&context);
         self.store_cache(&context, fingerprint, &analysis);
         Ok(analysis)
@@ -256,7 +279,7 @@ impl McpServer {
             analysis: Arc::clone(&analysis),
         });
         drop(state);
-        self.overview_from(&analysis)
+        self.overview_from(&analysis, DEFAULT_OVERVIEW_ISSUES)
     }
 
     fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
@@ -304,7 +327,7 @@ impl McpServer {
                 }
                 match self.call_tool(name, &arguments) {
                     Ok(value) => {
-                        let text = serde_json::to_string_pretty(&value).map_err(|error| {
+                        let text = serde_json::to_string(&value).map_err(|error| {
                             RpcError::Internal(format!("Ошибка сериализации ответа: {error}"))
                         })?;
                         Ok(json!({
@@ -330,11 +353,14 @@ impl McpServer {
                 let index_path = optional_str(args, "indexPath")?.map(PathBuf::from);
                 self.tool_open_pack(PathBuf::from(path), index_path)
             }
-            "get_pack_overview" => self.overview(),
+            "get_pack_overview" => self.tool_get_pack_overview(args),
+            "list_issues" => self.tool_list_issues(args),
             "list_mods" => self.tool_list_mods(args),
             "get_mod" => self.tool_get_mod(args),
             "list_overlap_candidates" => self.tool_list_overlap_candidates(args),
+            "get_overlap_candidate" => self.tool_get_overlap_candidate(args),
             "set_overlap_verdict" => self.tool_set_overlap_verdict(args),
+            "set_overlap_verdicts" => self.tool_set_overlap_verdicts(args),
             "clear_overlap_verdict" => self.tool_clear_overlap_verdict(args),
             "suggest_overlap_pair" => self.tool_suggest_overlap_pair(args),
             "remove_suggested_pair" => self.tool_remove_suggested_pair(args),
@@ -344,12 +370,15 @@ impl McpServer {
         }
     }
 
-    fn overview(&self) -> Result<Value, String> {
+    fn tool_get_pack_overview(&self, args: &Value) -> Result<Value, String> {
+        let issue_limit = optional_usize(args, "issueLimit")?
+            .unwrap_or(DEFAULT_OVERVIEW_ISSUES)
+            .min(MAX_OVERVIEW_ISSUES);
         let analysis = self.analysis()?;
-        self.overview_from(&analysis)
+        self.overview_from(&analysis, issue_limit)
     }
 
-    fn overview_from(&self, analysis: &PackAnalysis) -> Result<Value, String> {
+    fn overview_from(&self, analysis: &PackAnalysis, issue_limit: usize) -> Result<Value, String> {
         let items = &analysis.items;
         let rejected = items
             .functional_overlaps
@@ -373,11 +402,18 @@ impl McpServer {
                 .count();
         let pack = serde_json::to_value(&analysis.pack).map_err(json_error)?;
         let summary = serde_json::to_value(&analysis.summary).map_err(json_error)?;
-        let issues = serde_json::to_value(&analysis.issues).map_err(json_error)?;
+        let top_issues: Vec<_> = analysis.issues.iter().take(issue_limit).collect();
+        let top_issues = serde_json::to_value(&top_issues).map_err(json_error)?;
         Ok(json!({
             "pack": pack,
             "summary": summary,
-            "issues": issues,
+            "issues": {
+                "total": analysis.issues.len(),
+                "bySeverity": issue_severity_counts(&analysis.issues),
+                "byKind": issue_kind_counts(&analysis.issues)?,
+                "top": top_issues,
+                "topLimit": issue_limit
+            },
             "index": {
                 "available": items.available,
                 "sourcePath": items.source_path,
@@ -408,10 +444,50 @@ impl McpServer {
         }))
     }
 
+    fn tool_list_issues(&self, args: &Value) -> Result<Value, String> {
+        let severity = parse_severity_filter(args)?;
+        let kind = parse_kind_filter(args)?;
+        let mod_filter = optional_str(args, "modId")?;
+        let limit = arg_limit(args, DEFAULT_LIST_ISSUES_LIMIT)?;
+        let offset = arg_offset(args)?;
+        let analysis = self.analysis()?;
+        let mod_key = match &mod_filter {
+            None => None,
+            Some(wanted) => {
+                let node = analysis
+                    .mods
+                    .iter()
+                    .find(|node| node.mod_id.eq_ignore_ascii_case(wanted) || node.key == *wanted)
+                    .ok_or_else(|| format!("Мод «{wanted}» не найден в сборке"))?;
+                Some(node.key.as_str())
+            }
+        };
+        let matched: Vec<_> = analysis
+            .issues
+            .iter()
+            .filter(|issue| severity.map_or(true, |value| issue.severity == value))
+            .filter(|issue| kind.map_or(true, |value| issue.kind == value))
+            .filter(|issue| {
+                mod_key.map_or(true, |key| issue.mod_keys.iter().any(|item| item == key))
+            })
+            .collect();
+        let page: Vec<_> = matched.iter().skip(offset).take(limit).collect();
+        let page_value = serde_json::to_value(&page).map_err(json_error)?;
+        Ok(json!({
+            "total": matched.len(),
+            "count": page.len(),
+            "limit": limit,
+            "offset": offset,
+            "issues": page_value
+        }))
+    }
+
     fn tool_list_mods(&self, args: &Value) -> Result<Value, String> {
         let query = optional_str(args, "query")?.map(|value| value.to_lowercase());
+        let limit = arg_limit(args, DEFAULT_LIST_MODS_LIMIT)?;
+        let offset = arg_offset(args)?;
         let analysis = self.analysis()?;
-        let mods: Vec<_> = analysis
+        let matched: Vec<_> = analysis
             .mods
             .iter()
             .filter(|node| match &query {
@@ -428,11 +504,20 @@ impl McpServer {
                 }
             })
             .collect();
-        let mods_value = serde_json::to_value(&mods).map_err(json_error)?;
+        let page: Vec<_> = matched
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|node| brief_mod(node))
+            .collect();
         Ok(json!({
+            "fields": MOD_LIST_FIELDS,
             "total": analysis.mods.len(),
-            "count": mods.len(),
-            "mods": mods_value
+            "matched": matched.len(),
+            "count": page.len(),
+            "limit": limit,
+            "offset": offset,
+            "mods": page
         }))
     }
 
@@ -461,7 +546,13 @@ impl McpServer {
         if !matches!(source.as_str(), "all" | "rule" | "index") {
             return Err("Параметр «source» должен быть all, rule или index".to_string());
         }
+        let decision = optional_str(args, "decision")?.unwrap_or_else(|| "all".to_string());
+        if !matches!(decision.as_str(), "all" | "unresolved" | "resolved") {
+            return Err("Параметр «decision» должен быть all, unresolved или resolved".to_string());
+        }
         let mod_filter = optional_str(args, "modId")?;
+        let limit = arg_limit(args, DEFAULT_LIST_CANDIDATES_LIMIT)?;
+        let offset = arg_offset(args)?;
         let analysis = self.analysis()?;
         let items = &analysis.items;
         let mod_matches = |mods: &[ModRef]| match &mod_filter {
@@ -470,94 +561,146 @@ impl McpServer {
                 .iter()
                 .any(|item| item.mod_id.eq_ignore_ascii_case(filter)),
         };
+        let decision_matches = |verdict: Option<&AiVerdict>| match decision.as_str() {
+            "unresolved" => verdict.is_none(),
+            "resolved" => verdict.is_some(),
+            _ => true,
+        };
 
-        let mut functional = Vec::new();
+        let mut matched = Vec::new();
         if source != "index" {
             for overlap in &items.functional_overlaps {
-                if !mod_matches(&overlap.mods) {
-                    continue;
+                if mod_matches(&overlap.mods) && decision_matches(overlap.ai.as_ref()) {
+                    matched.push(brief_rule_candidate(overlap));
                 }
-                functional.push(json!({
-                    "candidateId": rule_candidate_id(&overlap.category),
-                    "source": "rule",
-                    "category": overlap.category,
-                    "label": overlap.label,
-                    "confidence": overlap.confidence,
-                    "mods": overlap.mods,
-                    "reason": overlap.reason,
-                    "verdict": overlap.ai,
-                    "rejectedByAi": rejected_by_ai(overlap.ai.as_ref()),
-                    "overriddenByUser": is_user_verdict(overlap.ai.as_ref())
-                }));
             }
         }
-
-        let mut similarities = Vec::new();
         if source != "rule" {
             for similarity in &items.index_similarities {
-                if !mod_matches(&similarity.mods) {
-                    continue;
+                if mod_matches(&similarity.mods) && decision_matches(similarity.ai.as_ref()) {
+                    matched.push(brief_index_candidate(similarity));
                 }
-                let ids: Vec<&str> = similarity
-                    .mods
-                    .iter()
-                    .map(|mod_ref| mod_ref.mod_id.as_str())
-                    .collect();
-                let candidate_id = if ids.len() == 2 {
-                    index_candidate_id(ids[0], ids[1])
-                } else {
-                    format!("index:{}", ids.join(":"))
-                };
-                similarities.push(json!({
-                    "candidateId": candidate_id,
-                    "source": "index",
-                    "confidence": similarity.confidence,
-                    "score": similarity.score,
-                    "mods": similarity.mods,
-                    "sharedTags": similarity.shared_tags,
-                    "sharedItemTokens": similarity.shared_item_tokens,
-                    "sharedRecipeTokens": similarity.shared_recipe_tokens,
-                    "reason": similarity.reason,
-                    "verdict": similarity.ai,
-                    "rejectedByAi": rejected_by_ai(similarity.ai.as_ref()),
-                    "overriddenByUser": is_user_verdict(similarity.ai.as_ref())
-                }));
             }
         }
-
+        let page: Vec<_> = matched.iter().skip(offset).take(limit).cloned().collect();
         let suggested: Vec<_> = items
             .suggested_overlaps
             .iter()
             .filter(|pair| mod_matches(&pair.mods))
+            .map(brief_suggested_pair)
             .collect();
-        let suggested_value = serde_json::to_value(&suggested).map_err(json_error)?;
-        let candidate_count = functional.len() + similarities.len();
         Ok(json!({
-            "candidateCount": candidate_count,
-            "functionalOverlaps": functional,
-            "indexSimilarities": similarities,
-            "suggestedPairs": suggested_value,
+            "total": matched.len(),
+            "count": page.len(),
+            "limit": limit,
+            "offset": offset,
+            "candidates": page,
+            "suggestedPairs": suggested,
             "reviewWarnings": items.review_warnings.clone()
         }))
     }
 
-    fn tool_set_overlap_verdict(&self, args: &Value) -> Result<Value, String> {
+    fn tool_get_overlap_candidate(&self, args: &Value) -> Result<Value, String> {
         let candidate_id = arg_str(args, "candidateId")?;
-        let verdict = arg_verdict(args, "verdict")?;
-        let reason = arg_str(args, "reason")?;
-        let confidence = parse_confidence(optional_str(args, "confidence")?)?;
-        let category = optional_str(args, "category")?;
-        let analysis = self.mutate_analysis(|context| {
-            save_ai_verdict_with_options(
-                &context.path,
-                &candidate_id,
-                verdict,
-                &reason,
-                confidence,
-                category.as_deref(),
-                self.load_options(context),
-            )
-            .map_err(|error| error.to_string())
+        let analysis = self.analysis()?;
+        let items = &analysis.items;
+        if let Some(pair_spec) = candidate_id.strip_prefix("suggested:") {
+            let (first, second) = pair_spec
+                .split_once(':')
+                .ok_or_else(|| format!("Некорректный ID кандидата «{candidate_id}»"))?;
+            let pair = items
+                .suggested_overlaps
+                .iter()
+                .find(|pair| {
+                    pair.mods.len() == 2
+                        && ((pair.mods[0].mod_id.eq_ignore_ascii_case(first)
+                            && pair.mods[1].mod_id.eq_ignore_ascii_case(second))
+                            || (pair.mods[0].mod_id.eq_ignore_ascii_case(second)
+                                && pair.mods[1].mod_id.eq_ignore_ascii_case(first)))
+                })
+                .ok_or_else(|| format!("Предложенная пара «{candidate_id}» не найдена"))?;
+            let mods = serde_json::to_value(&pair.mods).map_err(json_error)?;
+            return Ok(json!({
+                "candidateId": suggested_candidate_id(&pair.mods),
+                "source": "suggested",
+                "verdict": pair.verdict,
+                "confidence": pair.confidence,
+                "mods": mods,
+                "reason": pair.reason,
+                "category": pair.category
+            }));
+        }
+        let canonical = canonical_candidate_id(&candidate_id)
+            .ok_or_else(|| format!("Некорректный ID кандидата «{candidate_id}»"))?;
+        if let Some(category) = canonical.strip_prefix("rule:") {
+            let overlap = items
+                .functional_overlaps
+                .iter()
+                .find(|overlap| overlap.category == category)
+                .ok_or_else(|| format!("Кандидат «{canonical}» не найден"))?;
+            let mods = serde_json::to_value(&overlap.mods).map_err(json_error)?;
+            let verdict = serde_json::to_value(&overlap.ai).map_err(json_error)?;
+            return Ok(json!({
+                "candidateId": rule_candidate_id(&overlap.category),
+                "source": "rule",
+                "category": overlap.category,
+                "label": overlap.label,
+                "confidence": overlap.confidence,
+                "mods": mods,
+                "reason": overlap.reason,
+                "verdict": verdict,
+                "rejectedByAi": rejected_by_ai(overlap.ai.as_ref()),
+                "overriddenByUser": is_user_verdict(overlap.ai.as_ref())
+            }));
+        }
+        if let Some(pair) = canonical.strip_prefix("index:") {
+            let (first, second) = pair
+                .split_once(':')
+                .ok_or_else(|| format!("Некорректный ID кандидата «{canonical}»"))?;
+            let similarity = items
+                .index_similarities
+                .iter()
+                .find(|similarity| {
+                    similarity.mods.len() == 2
+                        && similarity.mods.iter().all(|mod_ref| {
+                            mod_ref.mod_id.eq_ignore_ascii_case(first)
+                                || mod_ref.mod_id.eq_ignore_ascii_case(second)
+                        })
+                        && ((similarity.mods[0].mod_id.eq_ignore_ascii_case(first)
+                            && similarity.mods[1].mod_id.eq_ignore_ascii_case(second))
+                            || (similarity.mods[0].mod_id.eq_ignore_ascii_case(second)
+                                && similarity.mods[1].mod_id.eq_ignore_ascii_case(first)))
+                })
+                .ok_or_else(|| format!("Кандидат «{canonical}» не найден"))?;
+            let mods = serde_json::to_value(&similarity.mods).map_err(json_error)?;
+            let verdict = serde_json::to_value(&similarity.ai).map_err(json_error)?;
+            let resolved_id =
+                index_candidate_id(&similarity.mods[0].mod_id, &similarity.mods[1].mod_id);
+            return Ok(json!({
+                "candidateId": resolved_id,
+                "source": "index",
+                "confidence": similarity.confidence,
+                "score": similarity.score,
+                "mods": mods,
+                "sharedTags": similarity.shared_tags,
+                "sharedItemTokens": similarity.shared_item_tokens,
+                "sharedRecipeTokens": similarity.shared_recipe_tokens,
+                "reason": similarity.reason,
+                "verdict": verdict,
+                "rejectedByAi": rejected_by_ai(similarity.ai.as_ref()),
+                "overriddenByUser": is_user_verdict(similarity.ai.as_ref())
+            }));
+        }
+        Err(format!("Кандидат «{canonical}» не найден"))
+    }
+
+    fn tool_set_overlap_verdict(&self, args: &Value) -> Result<Value, String> {
+        let entry = parse_verdict_entry(args)?;
+        let candidate_id = entry.candidate_id.clone();
+        let saved = serde_json::to_value(&entry).map_err(json_error)?;
+        let analysis = self.mutate_analysis(|context, current| {
+            save_ai_verdicts_with_analysis(&context.path, current, std::slice::from_ref(&entry))
+                .map_err(|error| error.to_string())
         })?;
         let effective_ref = find_verdict(&analysis.items, &candidate_id);
         let overridden = effective_ref.is_some_and(|verdict| verdict.source == VerdictSource::User);
@@ -565,21 +708,58 @@ impl McpServer {
         Ok(json!({
             "ok": true,
             "candidateId": candidate_id,
-            "saved": {
-                "verdict": verdict,
-                "reason": reason,
-                "confidence": confidence,
-                "category": category
-            },
+            "saved": saved,
             "effective": effective,
             "overriddenByUser": overridden
         }))
     }
 
+    fn tool_set_overlap_verdicts(&self, args: &Value) -> Result<Value, String> {
+        let Some(Value::Array(values)) = args.get("verdicts") else {
+            return Err("Параметр «verdicts» обязателен и должен быть массивом".to_string());
+        };
+        if values.is_empty() {
+            return Err("Параметр «verdicts» не может быть пустым".to_string());
+        }
+        if values.len() > MAX_BATCH_VERDICTS {
+            return Err(format!(
+                "За один вызов можно сохранить не более {MAX_BATCH_VERDICTS} вердиктов"
+            ));
+        }
+        let mut entries = Vec::with_capacity(values.len());
+        for value in values {
+            if !value.is_object() {
+                return Err("Каждый элемент «verdicts» должен быть объектом".to_string());
+            }
+            entries.push(parse_verdict_entry(value)?);
+        }
+        let analysis = self.mutate_analysis(|context, current| {
+            save_ai_verdicts_with_analysis(&context.path, current, &entries)
+                .map_err(|error| error.to_string())
+        })?;
+        let mut results = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let effective_ref = find_verdict(&analysis.items, &entry.candidate_id);
+            let overridden =
+                effective_ref.is_some_and(|verdict| verdict.source == VerdictSource::User);
+            let effective = serde_json::to_value(effective_ref).map_err(json_error)?;
+            results.push(json!({
+                "candidateId": entry.candidate_id,
+                "effective": effective,
+                "overriddenByUser": overridden
+            }));
+        }
+        Ok(json!({
+            "ok": true,
+            "saved": entries.len(),
+            "results": results
+        }))
+    }
+
     fn tool_clear_overlap_verdict(&self, args: &Value) -> Result<Value, String> {
         let candidate_id = arg_str(args, "candidateId")?;
-        let analysis = self.mutate_analysis(|context| {
-            clear_ai_verdict_with_options(&context.path, &candidate_id, self.load_options(context))
+        let analysis = self.mutate_analysis(|context, current| {
+            clear_ai_verdict_with_analysis(&context.path, current, &candidate_id)
                 .map_err(|error| error.to_string())
         })?;
         let effective_ref = find_verdict(&analysis.items, &candidate_id);
@@ -599,16 +779,16 @@ impl McpServer {
         let reason = arg_str(args, "reason")?;
         let confidence = parse_confidence(optional_str(args, "confidence")?)?;
         let category = optional_str(args, "category")?;
-        let analysis = self.mutate_analysis(|context| {
-            save_ai_suggested_pair_with_options(
+        let analysis = self.mutate_analysis(|context, current| {
+            save_ai_suggested_pair_with_analysis(
                 &context.path,
+                current,
                 &first,
                 &second,
                 verdict,
                 &reason,
                 confidence,
                 category.as_deref(),
-                self.load_options(context),
             )
             .map_err(|error| error.to_string())
         })?;
@@ -625,14 +805,9 @@ impl McpServer {
 
     fn tool_remove_suggested_pair(&self, args: &Value) -> Result<Value, String> {
         let (first, second) = arg_mods_pair(args)?;
-        let analysis = self.mutate_analysis(|context| {
-            remove_ai_suggested_pair_with_options(
-                &context.path,
-                &first,
-                &second,
-                self.load_options(context),
-            )
-            .map_err(|error| error.to_string())
+        let analysis = self.mutate_analysis(|context, current| {
+            remove_ai_suggested_pair_with_analysis(&context.path, current, &first, &second)
+                .map_err(|error| error.to_string())
         })?;
         Ok(json!({
             "ok": true,
@@ -645,7 +820,8 @@ impl McpServer {
         let query = optional_str(args, "query")?.map(|value| value.to_lowercase());
         let mod_filter = optional_str(args, "modId")?;
         let tag_filter = optional_str(args, "tag")?;
-        let limit = optional_usize(args, "limit")?.unwrap_or(50).clamp(1, 200);
+        let creative_tab_filter = optional_str(args, "creativeTab")?;
+        let limit = arg_limit(args, DEFAULT_SEARCH_ITEMS_LIMIT)?;
         let analysis = self.analysis()?;
         let items = &analysis.items;
         if !items.available {
@@ -663,6 +839,12 @@ impl McpServer {
                             .tags
                             .iter()
                             .any(|tag| tag.to_lowercase().contains(query))
+                        || item
+                            .creative_tab
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(query)
                 }
             };
             let mod_matches = mod_filter
@@ -671,25 +853,29 @@ impl McpServer {
             let tag_matches = tag_filter.as_ref().map_or(true, |filter| {
                 item.tags.iter().any(|tag| tag.eq_ignore_ascii_case(filter))
             });
-            if query_matches && mod_matches && tag_matches {
+            let tab_matches = creative_tab_filter.as_ref().map_or(true, |filter| {
+                item.creative_tab
+                    .as_deref()
+                    .is_some_and(|tab| tab.eq_ignore_ascii_case(filter))
+            });
+            if query_matches && mod_matches && tag_matches && tab_matches {
                 total += 1;
                 if matches.len() < limit {
-                    matches.push(item);
+                    matches.push(brief_item(item));
                 }
             }
         }
-        let matches_value = serde_json::to_value(&matches).map_err(json_error)?;
         Ok(json!({
             "total": total,
             "count": matches.len(),
             "limit": limit,
-            "items": matches_value
+            "items": matches
         }))
     }
 
     fn tool_get_item_recipes(&self, args: &Value) -> Result<Value, String> {
         let item_id = arg_str(args, "itemId")?;
-        let limit = optional_usize(args, "limit")?.unwrap_or(50).clamp(1, 200);
+        let limit = arg_limit(args, DEFAULT_RECIPES_LIMIT)?;
         let analysis = self.analysis()?;
         let items = &analysis.items;
         if !items.available {
@@ -707,7 +893,7 @@ impl McpServer {
             {
                 as_output_total += 1;
                 if as_output.len() < limit {
-                    as_output.push(recipe);
+                    as_output.push(brief_recipe(recipe));
                 }
             }
             if recipe
@@ -717,32 +903,183 @@ impl McpServer {
             {
                 as_ingredient_total += 1;
                 if as_ingredient.len() < limit {
-                    as_ingredient.push(recipe);
+                    as_ingredient.push(brief_recipe(recipe));
                 }
             }
         }
         let item_entry = items
             .items
             .iter()
-            .find(|item| item.id.eq_ignore_ascii_case(&item_id));
-        let item_value = serde_json::to_value(item_entry).map_err(json_error)?;
-        let outputs_value = serde_json::to_value(&as_output).map_err(json_error)?;
-        let ingredients_value = serde_json::to_value(&as_ingredient).map_err(json_error)?;
+            .find(|item| item.id.eq_ignore_ascii_case(&item_id))
+            .map(brief_item);
         Ok(json!({
             "itemId": item_id,
-            "item": item_value,
+            "item": item_entry,
             "asOutput": {
                 "total": as_output_total,
                 "limit": limit,
-                "recipes": outputs_value
+                "recipes": as_output
             },
             "asIngredient": {
                 "total": as_ingredient_total,
                 "limit": limit,
-                "recipes": ingredients_value
+                "recipes": as_ingredient
             }
         }))
     }
+}
+
+fn issue_severity_counts(issues: &[Issue]) -> Value {
+    let errors = issues
+        .iter()
+        .filter(|issue| issue.severity == Severity::Error)
+        .count();
+    let warnings = issues
+        .iter()
+        .filter(|issue| issue.severity == Severity::Warning)
+        .count();
+    json!({ "error": errors, "warning": warnings })
+}
+
+fn issue_kind_counts(issues: &[Issue]) -> Result<Value, String> {
+    let mut counts: std::collections::BTreeMap<IssueKind, usize> =
+        std::collections::BTreeMap::new();
+    for issue in issues {
+        *counts.entry(issue.kind).or_insert(0) += 1;
+    }
+    let mut map = serde_json::Map::new();
+    for (kind, count) in counts {
+        let key = serde_json::to_value(kind).map_err(json_error)?;
+        let key = key
+            .as_str()
+            .ok_or_else(|| "Ошибка сериализации типа проблемы".to_string())?
+            .to_string();
+        map.insert(key, json!(count));
+    }
+    Ok(Value::Object(map))
+}
+
+fn brief_mod(node: &ModNode) -> Value {
+    json!([
+        node.mod_id,
+        node.name,
+        node.version,
+        node.status,
+        node.dependencies.len()
+    ])
+}
+
+fn brief_rule_candidate(overlap: &FunctionalOverlap) -> Value {
+    json!({
+        "candidateId": rule_candidate_id(&overlap.category),
+        "confidence": overlap.confidence,
+        "mods": overlap.mods.iter().map(|item| item.mod_id.as_str()).collect::<Vec<_>>(),
+        "verdict": overlap.ai.as_ref().map(|verdict| verdict.verdict),
+        "verdictSource": overlap.ai.as_ref().map(|verdict| verdict.source)
+    })
+}
+
+fn brief_index_candidate(similarity: &IndexSimilarity) -> Value {
+    let ids: Vec<&str> = similarity
+        .mods
+        .iter()
+        .map(|item| item.mod_id.as_str())
+        .collect();
+    let candidate_id = if ids.len() == 2 {
+        index_candidate_id(ids[0], ids[1])
+    } else {
+        format!("index:{}", ids.join(":"))
+    };
+    json!({
+        "candidateId": candidate_id,
+        "confidence": similarity.confidence,
+        "score": similarity.score,
+        "mods": ids,
+        "verdict": similarity.ai.as_ref().map(|verdict| verdict.verdict),
+        "verdictSource": similarity.ai.as_ref().map(|verdict| verdict.source)
+    })
+}
+
+fn suggested_candidate_id(mods: &[ModRef]) -> String {
+    let ids: Vec<&str> = mods.iter().map(|item| item.mod_id.as_str()).collect();
+    format!("suggested:{}", ids.join(":"))
+}
+
+fn brief_suggested_pair(pair: &SuggestedOverlap) -> Value {
+    json!({
+        "candidateId": suggested_candidate_id(&pair.mods),
+        "mods": pair.mods.iter().map(|item| item.mod_id.as_str()).collect::<Vec<_>>(),
+        "verdict": pair.verdict,
+        "confidence": pair.confidence,
+        "category": pair.category,
+        "reason": pair.reason
+    })
+}
+
+fn brief_item(item: &ItemEntry) -> Value {
+    let mut value = json!({
+        "id": item.id,
+        "name": item.name,
+        "modId": item.mod_id,
+        "tags": item.tags
+    });
+    if let Some(tab) = &item.creative_tab {
+        value["creativeTab"] = json!(tab);
+    }
+    value
+}
+
+fn brief_recipe(recipe: &RecipeEntry) -> Value {
+    json!({
+        "id": recipe.id,
+        "recipeType": recipe.recipe_type,
+        "outputs": recipe.outputs.iter().map(|stack| json!({
+            "item": stack.item,
+            "count": stack.count
+        })).collect::<Vec<_>>(),
+        "ingredients": recipe.ingredients
+    })
+}
+
+fn parse_verdict_entry(value: &Value) -> Result<ReviewEntry, String> {
+    Ok(ReviewEntry {
+        candidate_id: arg_str(value, "candidateId")?,
+        verdict: arg_verdict(value, "verdict")?,
+        reason: arg_str(value, "reason")?,
+        confidence: parse_confidence(optional_str(value, "confidence")?)?,
+        category: optional_str(value, "category")?,
+    })
+}
+
+fn parse_severity_filter(args: &Value) -> Result<Option<Severity>, String> {
+    let Some(value) = optional_str(args, "severity")? else {
+        return Ok(None);
+    };
+    let parsed = serde_json::from_value::<Severity>(Value::String(value.clone()))
+        .map_err(|_| format!("Неизвестная важность «{value}». Допустимые: error, warning"))?;
+    Ok(Some(parsed))
+}
+
+fn parse_kind_filter(args: &Value) -> Result<Option<IssueKind>, String> {
+    let Some(value) = optional_str(args, "kind")? else {
+        return Ok(None);
+    };
+    let parsed = serde_json::from_value::<IssueKind>(Value::String(value.clone())).map_err(|_| {
+        format!(
+            "Неизвестный тип проблемы «{value}». Допустимые: missingDependency, versionMismatch, incompatible, discouraged, duplicateModId, loaderMismatch, unidentifiedJar, unreadableJar"
+        )
+    })?;
+    Ok(Some(parsed))
+}
+
+fn arg_limit(args: &Value, default: usize) -> Result<usize, String> {
+    Ok(optional_usize(args, "limit")?
+        .unwrap_or(default)
+        .clamp(1, MAX_LIST_LIMIT))
+}
+
+fn arg_offset(args: &Value) -> Result<usize, String> {
+    Ok(optional_usize(args, "offset")?.unwrap_or(0))
 }
 
 fn validate_pack_paths(
@@ -810,13 +1147,13 @@ pub fn parse_error_response(message: impl Into<String>) -> Value {
     )
 }
 
-fn rejected_by_ai(verdict: Option<&fixpack_core::domain::overlap_review::AiVerdict>) -> bool {
+fn rejected_by_ai(verdict: Option<&AiVerdict>) -> bool {
     verdict.is_some_and(|verdict| {
         verdict.source == VerdictSource::Ai && verdict.verdict == ReviewVerdict::Different
     })
 }
 
-fn is_user_verdict(verdict: Option<&fixpack_core::domain::overlap_review::AiVerdict>) -> bool {
+fn is_user_verdict(verdict: Option<&AiVerdict>) -> bool {
     verdict.is_some_and(|verdict| verdict.source == VerdictSource::User)
 }
 
@@ -934,22 +1271,75 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_pack_overview",
             "annotations": {"readOnlyHint": true, "destructiveHint": false},
-            "description": "Сводка открытой сборки: метаданные, проблемы зависимостей, статус индекса, счётчики повторов и дублей.",
+            "description": "Сводка открытой сборки: метаданные, счётчики проблем по важности/типу и первые N проблем, статус индекса, счётчики повторов и дублей. Полный список проблем — через list_issues.",
             "inputSchema": {
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "issueLimit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 20,
+                        "description": "Сколько первых проблем включить в top (по умолчанию 5)"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "list_issues",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
+            "description": "Проблемы статического анализа с фильтрами по важности, типу и моду и пагинацией.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "severity": {
+                        "type": "string",
+                        "enum": ["error", "warning"],
+                        "description": "Важность проблемы"
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["missingDependency", "versionMismatch", "incompatible", "discouraged", "duplicateModId", "loaderMismatch", "unidentifiedJar", "unreadableJar"],
+                        "description": "Тип проблемы"
+                    },
+                    "modId": {
+                        "type": "string",
+                        "description": "Оставить проблемы, связанные с этим модом"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Максимум проблем (по умолчанию 20)"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Смещение (по умолчанию 0)"
+                    }
+                }
             }
         }),
         json!({
             "name": "list_mods",
             "annotations": {"readOnlyHint": true, "destructiveHint": false},
-            "description": "Список модов сборки с метаданными, зависимостями и статусом. Можно отфильтровать строкой query по modId, названию или описанию.",
+            "description": "Краткий список модов (modId, имя, версия, статус, число зависимостей) с фильтром query и пагинацией. Полный мод с зависимостями — через get_mod.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Необязательная подстрока для фильтра"
+                        "description": "Необязательная подстрока по modId, названию или описанию"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Максимум модов (по умолчанию 50)"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Смещение (по умолчанию 0)"
                     }
                 }
             }
@@ -972,7 +1362,7 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "list_overlap_candidates",
             "annotations": {"readOnlyHint": true, "destructiveHint": false},
-            "description": "Кандидаты в повторы функционала: правила/jar (rule:<category>) и пересечения по индексу (index:<a>:<b>) с кандидатными ID, причинами, общими сигналами и текущими вердиктами; плюс предложенные ранее пары.",
+            "description": "Краткие кандидаты в повторы функционала (rule:<category>, index:<a>:<b>) с текущим вердиктом, фильтром по решению и пагинацией; плюс предложенные ранее пары. Сигналы, причины и полный вердикт — через get_overlap_candidate.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -981,11 +1371,42 @@ fn tool_definitions() -> Vec<Value> {
                         "enum": ["all", "rule", "index"],
                         "description": "Какие кандидаты вернуть (по умолчанию all)"
                     },
+                    "decision": {
+                        "type": "string",
+                        "enum": ["all", "unresolved", "resolved"],
+                        "description": "Фильтр по наличию вердикта (по умолчанию all)"
+                    },
                     "modId": {
                         "type": "string",
                         "description": "Оставить только кандидатов с этим modId"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Максимум кандидатов (по умолчанию 20)"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Смещение (по умолчанию 0)"
                     }
                 }
+            }
+        }),
+        json!({
+            "name": "get_overlap_candidate",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
+            "description": "Детали одного кандидата: причина, общие сигналы (для index), полный вердикт, признаки отклонения ИИ и ручного решения. Поддерживает rule:<category>, index:<a>:<b> и suggested:<a>:<b>.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "candidateId": {
+                        "type": "string",
+                        "description": "ID кандидата из list_overlap_candidates"
+                    }
+                },
+                "required": ["candidateId"]
             }
         }),
         json!({
@@ -1018,6 +1439,47 @@ fn tool_definitions() -> Vec<Value> {
                     }
                 },
                 "required": ["candidateId", "verdict", "reason"]
+            }
+        }),
+        json!({
+            "name": "set_overlap_verdicts",
+            "annotations": {"readOnlyHint": false, "destructiveHint": true},
+            "description": "Пакетно сохранить вердикты ИИ (до 200 за вызов) одним чтением/записью файла и без повторного анализа сборки. Каждый элемент: candidateId, verdict, reason, необязательные confidence и category. Ручные решения пользователя имеют приоритет.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "verdicts": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 200,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "candidateId": {
+                                    "type": "string",
+                                    "description": "ID кандидата: rule:<category> или index:<a>:<b>"
+                                },
+                                "verdict": {
+                                    "type": "string",
+                                    "enum": ["same_function", "different", "compatible_addition"]
+                                },
+                                "reason": {
+                                    "type": "string",
+                                    "description": "Короткое обоснование вердикта"
+                                },
+                                "confidence": {
+                                    "type": "string",
+                                    "enum": ["high", "medium", "low"]
+                                },
+                                "category": {
+                                    "type": "string"
+                                }
+                            },
+                            "required": ["candidateId", "verdict", "reason"]
+                        }
+                    }
+                },
+                "required": ["verdicts"]
             }
         }),
         json!({
@@ -1094,7 +1556,7 @@ fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Подстрока по id, названию или тегу"
+                        "description": "Подстрока по id, названию, тегу или creativeTab"
                     },
                     "modId": {
                         "type": "string",
@@ -1104,11 +1566,15 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "description": "Точный тег предмета"
                     },
+                    "creativeTab": {
+                        "type": "string",
+                        "description": "Точное имя творческой вкладки"
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 200,
-                        "description": "Максимум предметов (по умолчанию 50)"
+                        "description": "Максимум предметов (по умолчанию 20)"
                     }
                 }
             }
@@ -1128,7 +1594,7 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 200,
-                        "description": "Максимум рецептов в каждом списке (по умолчанию 50)"
+                        "description": "Максимум рецептов в каждом списке (по умолчанию 20)"
                     }
                 },
                 "required": ["itemId"]
@@ -1427,8 +1893,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
-    use fixpack_core::domain::analysis::Summary;
-    use fixpack_core::domain::metadata::LoaderKind;
+    use fixpack_core::domain::analysis::{DependencyView, ModStatus, Summary};
+    use fixpack_core::domain::items::ItemStackEntry;
+    use fixpack_core::domain::metadata::{DependencyKind, JarFingerprint, LoaderKind};
     use fixpack_core::domain::pack::{PackFormat, PackInfo};
 
     use super::*;
@@ -1714,5 +2181,285 @@ mod tests {
             let overview: Value = serde_json::from_str(text).unwrap();
             assert_eq!(overview["pack"]["name"], "slow");
         }
+    }
+
+    fn large_analysis() -> PackAnalysis {
+        let mut analysis = empty_analysis("LargePack");
+        analysis.pack.loader = LoaderKind::NeoForge;
+        for index in 0..150 {
+            let mod_id = format!("mod{index:03}");
+            analysis.mods.push(ModNode {
+                key: mod_id.clone(),
+                mod_id: mod_id.clone(),
+                name: format!("Alpha Metals {index}"),
+                version: "1.2.3".to_string(),
+                description: Some("Длинное описание мода для проверки краткой выдачи. ".repeat(4)),
+                authors: vec!["Author One".to_string(), "Author Two".to_string()],
+                loader: LoaderKind::NeoForge,
+                file_name: format!("{mod_id}-1.2.3-beta+build.456.jar"),
+                provides: Vec::new(),
+                status: ModStatus::Ok,
+                dependencies: vec![DependencyView {
+                    mod_id: "neoforge".to_string(),
+                    kind: DependencyKind::Required,
+                    version_range: "[21.1,)".to_string(),
+                    target: None,
+                    satisfied: Some(true),
+                    builtin: true,
+                    bundled: None,
+                }],
+                fingerprint: JarFingerprint::default(),
+            });
+        }
+        for index in 0..60 {
+            analysis.issues.push(Issue {
+                severity: if index % 6 == 0 {
+                    Severity::Warning
+                } else {
+                    Severity::Error
+                },
+                kind: IssueKind::MissingDependency,
+                message: format!(
+                    "Проблема номер {index}: длинное сообщение об отсутствующей зависимости обязательного мода"
+                ),
+                mod_keys: vec![format!("mod{:03}", index % 150)],
+            });
+        }
+        let refs: Vec<ModRef> = (0..50)
+            .map(|index| ModRef {
+                key: format!("mod{index:03}"),
+                mod_id: format!("mod{index:03}"),
+                name: format!("Alpha Metals {index}"),
+            })
+            .collect();
+        for pair in 0..50 {
+            let first = refs[pair].clone();
+            let second = refs[(pair + 1) % refs.len()].clone();
+            analysis.items.functional_overlaps.push(FunctionalOverlap {
+                category: format!("category_{pair}"),
+                label: "Длинная метка категории повтора функционала".to_string(),
+                confidence: OverlapConfidence::Medium,
+                mods: vec![first.clone(), second.clone()],
+                reason: "Длинная причина повтора функционала модов. ".repeat(3),
+                ai: None,
+            });
+            analysis.items.index_similarities.push(IndexSimilarity {
+                mods: vec![first, second],
+                confidence: OverlapConfidence::Medium,
+                score: 0.42,
+                shared_tags: vec![
+                    "c:very_long_tag_one".to_string(),
+                    "c:very_long_tag_two".to_string(),
+                ],
+                shared_item_tokens: vec!["copper".to_string()],
+                shared_recipe_tokens: Vec::new(),
+                reason: "Длинная причина пересечения по данным индекса. ".repeat(3),
+                ai: None,
+            });
+        }
+        for index in 0..300 {
+            analysis.items.items.push(ItemEntry {
+                id: format!("mod{:03}:copper_item_{index}", index % 50),
+                name: format!("Медный предмет номер {index}"),
+                mod_id: format!("mod{:03}", index % 50),
+                tags: vec![
+                    "c:ingots".to_string(),
+                    "c:copper_ingots".to_string(),
+                    "c:very_long_tag".to_string(),
+                ],
+                creative_tab: Some("minecraft:building_blocks".to_string()),
+            });
+        }
+        for index in 0..80 {
+            analysis.items.recipes.push(RecipeEntry {
+                id: format!("mod{:03}:recipe_{index}", index % 50),
+                recipe_type: "minecraft:crafting_shaped".to_string(),
+                mod_id: format!("mod{:03}", index % 50),
+                outputs: vec![ItemStackEntry {
+                    item: format!("mod{:03}:copper_item_{index}", index % 50),
+                    count: 1,
+                }],
+                ingredients: vec![
+                    "mod000:copper_ingot".to_string(),
+                    "minecraft:hammer".to_string(),
+                ],
+            });
+        }
+        analysis.items.available = true;
+        analysis.items.items_count = analysis.items.items.len();
+        analysis.items.recipes_count = analysis.items.recipes.len();
+        analysis
+    }
+
+    fn call_tool_text(server: &McpServer, name: &str, arguments: Value) -> String {
+        let result = call_result(server.handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })));
+        assert_ne!(result.get("isError"), Some(&json!(true)), "{result}");
+        result["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn brief_tool_responses_fit_token_budgets() {
+        let temp = tempfile::tempdir().unwrap();
+        let analysis = Arc::new(large_analysis());
+        let server = McpServer::with_analyzer(Arc::new(move |_context| Ok((*analysis).clone())));
+        server.open_pack(temp.path().to_path_buf(), None).unwrap();
+
+        let mods = call_tool_text(&server, "list_mods", json!({}));
+        assert!(mods.len() <= 4 * 1024, "list_mods: {} bytes", mods.len());
+        assert!(!mods.contains('\n'));
+        let parsed: Value = serde_json::from_str(&mods).unwrap();
+        assert_eq!(parsed["count"], 50);
+        assert_eq!(parsed["total"], 150);
+
+        let candidates = call_tool_text(&server, "list_overlap_candidates", json!({}));
+        assert!(
+            candidates.len() <= 4 * 1024,
+            "list_overlap_candidates: {} bytes",
+            candidates.len()
+        );
+        assert!(!candidates.contains('\n'));
+        let parsed: Value = serde_json::from_str(&candidates).unwrap();
+        assert_eq!(parsed["count"], 20);
+        assert_eq!(parsed["total"], 100);
+
+        let items = call_tool_text(&server, "search_items", json!({ "query": "copper" }));
+        assert!(
+            items.len() <= 4 * 1024,
+            "search_items: {} bytes",
+            items.len()
+        );
+        assert!(!items.contains('\n'));
+        let parsed: Value = serde_json::from_str(&items).unwrap();
+        assert_eq!(parsed["count"], 20);
+        assert_eq!(parsed["total"], 300);
+
+        let overview = call_tool_text(&server, "get_pack_overview", json!({}));
+        assert!(
+            overview.len() <= 4 * 1024,
+            "get_pack_overview: {} bytes",
+            overview.len()
+        );
+        let parsed: Value = serde_json::from_str(&overview).unwrap();
+        assert_eq!(parsed["issues"]["total"], 60);
+        assert_eq!(parsed["issues"]["top"].as_array().unwrap().len(), 5);
+        assert_eq!(parsed["issues"]["bySeverity"]["error"], 50);
+        assert_eq!(parsed["issues"]["bySeverity"]["warning"], 10);
+        assert_eq!(parsed["issues"]["byKind"]["missingDependency"], 60);
+
+        let recipes = call_tool_text(
+            &server,
+            "get_item_recipes",
+            json!({ "itemId": "mod000:copper_item_0" }),
+        );
+        assert!(
+            recipes.len() <= 4 * 1024,
+            "get_item_recipes: {} bytes",
+            recipes.len()
+        );
+        assert!(!recipes.contains('\n'));
+    }
+
+    #[test]
+    fn verdict_mutations_reuse_cached_analysis() {
+        let temp = tempfile::tempdir().unwrap();
+        let pack = temp.path().join("pack");
+        fs::create_dir_all(&pack).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let analyzer_calls = Arc::clone(&calls);
+        let server = McpServer::with_analyzer(Arc::new(move |_context| {
+            analyzer_calls.fetch_add(1, Ordering::SeqCst);
+            let mut analysis = empty_analysis("mut");
+            analysis.items.functional_overlaps.push(FunctionalOverlap {
+                category: "energy".to_string(),
+                label: "Энергия".to_string(),
+                confidence: OverlapConfidence::Medium,
+                mods: vec![
+                    ModRef {
+                        key: "first".to_string(),
+                        mod_id: "first".to_string(),
+                        name: "First".to_string(),
+                    },
+                    ModRef {
+                        key: "second".to_string(),
+                        mod_id: "second".to_string(),
+                        name: "Second".to_string(),
+                    },
+                ],
+                reason: "тест".to_string(),
+                ai: None,
+            });
+            analysis.items.index_similarities.push(IndexSimilarity {
+                mods: vec![
+                    ModRef {
+                        key: "alpha".to_string(),
+                        mod_id: "alpha".to_string(),
+                        name: "Alpha".to_string(),
+                    },
+                    ModRef {
+                        key: "beta".to_string(),
+                        mod_id: "beta".to_string(),
+                        name: "Beta".to_string(),
+                    },
+                ],
+                confidence: OverlapConfidence::Medium,
+                score: 0.4,
+                shared_tags: Vec::new(),
+                shared_item_tokens: Vec::new(),
+                shared_recipe_tokens: Vec::new(),
+                reason: "тест".to_string(),
+                ai: None,
+            });
+            Ok(analysis)
+        }));
+        server.open_pack(pack, None).unwrap();
+        assert_eq!(overview_json(&server)["overlaps"]["rejectedByAi"], 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let batch = call_result(server.handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "set_overlap_verdicts",
+                "arguments": {
+                    "verdicts": [
+                        { "candidateId": "rule:energy", "verdict": "different", "reason": "разное" },
+                        { "candidateId": "index:alpha:beta", "verdict": "same_function", "reason": "похоже" }
+                    ]
+                }
+            }
+        })));
+        assert_ne!(batch["result"].get("isError"), Some(&json!(true)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let overview = overview_json(&server);
+        assert_eq!(overview["overlaps"]["rejectedByAi"], 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let detail = call_tool_text(
+            &server,
+            "get_overlap_candidate",
+            json!({ "candidateId": "index:alpha:beta" }),
+        );
+        let detail: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["verdict"]["verdict"], "same_function");
+        assert_eq!(detail["verdict"]["source"], "ai");
+
+        let cleared = call_result(server.handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "clear_overlap_verdict",
+                "arguments": { "candidateId": "rule:energy" }
+            }
+        })));
+        assert_ne!(cleared["result"].get("isError"), Some(&json!(true)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(overview_json(&server)["overlaps"]["rejectedByAi"], 0);
     }
 }

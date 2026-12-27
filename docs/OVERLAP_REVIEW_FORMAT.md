@@ -7,8 +7,8 @@ FixPack не вызывает ИИ сам и не хранит ключи. Ве�
 
 ## 1. Вердикты ИИ: `fixpack-overlaps-review.json`
 
-Файл пишут инструменты `set_overlap_verdict`, `clear_overlap_verdict`,
-`suggest_overlap_pair`, `remove_suggested_pair`. Схема версии `1`:
+Файл пишут инструменты `set_overlap_verdict`, `set_overlap_verdicts` (пакетно),
+`clear_overlap_verdict`, `suggest_overlap_pair`, `remove_suggested_pair`. Схема версии `1`:
 
 ```json
 {

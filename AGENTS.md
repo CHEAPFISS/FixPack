@@ -173,9 +173,12 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
     отбрасывается, до 50 пар; это эвристика, не `Issue`.
 - ИИ-проверка повторов (1C) без сети и ключей — MCP-сервер `crates/fixpack-mcp`
   (stdio JSON-RPC 2.0; запасной HTTP-режим `--http [addr]`): инструменты `open_pack`,
-  `get_pack_overview`, `list_mods`, `get_mod`, `list_overlap_candidates`,
-  `set_overlap_verdict`, `clear_overlap_verdict`, `suggest_overlap_pair`,
-  `remove_suggested_pair`, `search_items`, `get_item_recipes`. Вердикты и `suggestedPairs`
+  `get_pack_overview`, `list_issues`, `list_mods`, `get_mod`, `list_overlap_candidates`,
+  `get_overlap_candidate`, `set_overlap_verdict`, `set_overlap_verdicts`,
+  `clear_overlap_verdict`, `suggest_overlap_pair`, `remove_suggested_pair`, `search_items`,
+  `get_item_recipes`. Ответы — компактный JSON с краткими проекциями, лимитами и
+  пагинацией (1D); вердикты применяются к закэшированному `PackAnalysis` без повторного
+  анализа (`set_overlap_verdicts` пишет пакет за одну запись). Вердикты и `suggestedPairs`
   сохраняются в `fixpack-overlaps-review.json` атомарно (существующий файл или
   `config/fixpack/`; для папки `mods` — рядом с ней); проверяются существование
   кандидата/модов, запрет `different` в `suggestedPairs`, непустое обоснование. При

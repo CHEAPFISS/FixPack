@@ -304,40 +304,79 @@ pub fn save_manual_decision(
     write_manual_decisions(&path, &manual.reviews)
 }
 
-/// Adds or replaces one AI verdict in the review storage.
-pub fn save_ai_verdict(pack_path: &Path, entry: ReviewEntry) -> Result<(), ReviewError> {
-    let candidate_id = canonical_candidate_id(&entry.candidate_id).ok_or_else(|| {
-        ReviewError::InvalidEntry(format!(
-            "ID кандидата «{}» должен начинаться с rule: или index:",
-            entry.candidate_id.trim()
-        ))
-    })?;
-    let reason = entry.reason.trim().to_string();
-    if reason.is_empty() {
-        return Err(ReviewError::InvalidEntry(format!(
-            "пустое обоснование для «{candidate_id}»"
-        )));
+/// Adds or replaces a batch of AI verdicts in one read-modify-write pass.
+/// All entries are validated before the file is touched; duplicate candidate
+/// ids in the batch are rejected. Returns the stored review contents.
+pub fn save_ai_verdicts(
+    pack_path: &Path,
+    entries: &[ReviewEntry],
+) -> Result<OverlapReview, ReviewError> {
+    if entries.is_empty() {
+        return Err(ReviewError::InvalidEntry(
+            "пустой список вердиктов".to_string(),
+        ));
+    }
+    let mut prepared = Vec::with_capacity(entries.len());
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    for entry in entries {
+        let candidate_id = canonical_candidate_id(&entry.candidate_id).ok_or_else(|| {
+            ReviewError::InvalidEntry(format!(
+                "ID кандидата «{}» должен начинаться с rule: или index:",
+                entry.candidate_id.trim()
+            ))
+        })?;
+        let reason = entry.reason.trim().to_string();
+        if reason.is_empty() {
+            return Err(ReviewError::InvalidEntry(format!(
+                "пустое обоснование для «{candidate_id}»"
+            )));
+        }
+        if !seen.insert(candidate_id.clone()) {
+            return Err(ReviewError::InvalidEntry(format!(
+                "повторяется кандидат «{candidate_id}»"
+            )));
+        }
+        prepared.push(ReviewEntry {
+            candidate_id,
+            verdict: entry.verdict,
+            reason,
+            confidence: entry.confidence,
+            category: entry
+                .category
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+        });
     }
     let (path, mut review) = load_or_empty_review(pack_path)?;
-    review.reviews.retain(|existing| {
-        canonical_candidate_id(&existing.candidate_id).as_deref() != Some(candidate_id.as_str())
-    });
-    review.reviews.push(ReviewEntry {
-        candidate_id,
-        verdict: entry.verdict,
-        reason,
-        confidence: entry.confidence,
-        category: entry
-            .category
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty()),
-    });
+    for entry in prepared {
+        review.reviews.retain(|existing| {
+            canonical_candidate_id(&existing.candidate_id).as_deref()
+                != Some(entry.candidate_id.as_str())
+        });
+        review.reviews.push(entry);
+    }
     review
         .reviews
         .sort_by(|a, b| a.candidate_id.cmp(&b.candidate_id));
     review.warnings.clear();
     review.schema_version = SUPPORTED_SCHEMA_VERSION;
-    write_review(&path, &review)
+    write_review(&path, &review)?;
+    Ok(review)
+}
+
+/// Loads the current AI review file (empty review when no file exists yet).
+pub fn load_current_review(pack_path: &Path) -> Result<OverlapReview, ReviewError> {
+    match find_review_file(pack_path) {
+        Some(path) => load_review(&path),
+        None => Ok(OverlapReview {
+            schema_version: SUPPORTED_SCHEMA_VERSION,
+            reviews: Vec::new(),
+            suggested_pairs: Vec::new(),
+            warnings: Vec::new(),
+        }),
+    }
 }
 
 /// Removes one AI verdict; returns `true` if an entry was removed.

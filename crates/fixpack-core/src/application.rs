@@ -15,8 +15,8 @@ use crate::domain::items::{
 };
 use crate::domain::metadata::LoaderKind;
 use crate::domain::overlap_review::{
-    apply_manual_decisions, apply_review, candidate_exists, index_candidate_id, rule_candidate_id,
-    ReviewEntry, ReviewVerdict, SuggestedPair,
+    apply_manual_decisions, apply_review, candidate_exists, index_candidate_id, reapply_review,
+    rule_candidate_id, OverlapReview, ReviewEntry, ReviewVerdict, SuggestedPair,
 };
 use crate::domain::pack::PackInfo;
 
@@ -146,6 +146,50 @@ pub fn save_overlap_decision_with_options(
     load_and_analyze_with_options(path, options)
 }
 
+/// Saves or replaces a batch of AI verdicts for candidates known in an
+/// already loaded analysis and returns an updated copy without re-reading jars
+/// or the index. User decisions still take precedence.
+pub fn save_ai_verdicts_with_analysis(
+    path: &Path,
+    analysis: &PackAnalysis,
+    entries: &[ReviewEntry],
+) -> Result<PackAnalysis, ImportError> {
+    if entries.is_empty() {
+        return Err(invalid_entry("пустой список вердиктов"));
+    }
+    let mut prepared = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let candidate_id = entry.candidate_id.trim();
+        if candidate_id.is_empty() {
+            return Err(invalid_entry("пустой ID кандидата"));
+        }
+        if entry.reason.trim().is_empty() {
+            return Err(invalid_entry(format!(
+                "пустое обоснование для «{candidate_id}»"
+            )));
+        }
+        if !candidate_exists(&analysis.items, candidate_id) {
+            return Err(invalid_entry(format!(
+                "неизвестный кандидат «{candidate_id}»"
+            )));
+        }
+        prepared.push(ReviewEntry {
+            candidate_id: candidate_id.to_string(),
+            verdict: entry.verdict,
+            reason: entry.reason.trim().to_string(),
+            confidence: entry.confidence,
+            category: entry
+                .category
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+        });
+    }
+    let stored = review::save_ai_verdicts(path, &prepared).map_err(map_review_error)?;
+    Ok(analysis_with_review(analysis, &stored))
+}
+
 /// Saves or replaces an AI verdict for a known rule/index candidate, then
 /// returns the refreshed analysis. User decisions still take precedence.
 pub fn save_ai_verdict_with_options(
@@ -168,14 +212,10 @@ pub fn save_ai_verdict_with_options(
         )));
     }
     let analysis = load_and_analyze_with_options(path, options)?;
-    if !candidate_exists(&analysis.items, candidate_id) {
-        return Err(invalid_entry(format!(
-            "неизвестный кандидат «{candidate_id}»"
-        )));
-    }
-    review::save_ai_verdict(
+    save_ai_verdicts_with_analysis(
         path,
-        ReviewEntry {
+        &analysis,
+        &[ReviewEntry {
             candidate_id: candidate_id.to_string(),
             verdict,
             reason: reason.to_string(),
@@ -184,10 +224,29 @@ pub fn save_ai_verdict_with_options(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_string),
-        },
+        }],
     )
-    .map_err(map_review_error)?;
-    load_and_analyze_with_options(path, options)
+}
+
+/// Removes an AI verdict for a candidate known in an already loaded analysis
+/// and returns an updated copy without re-reading jars or the index.
+pub fn clear_ai_verdict_with_analysis(
+    path: &Path,
+    analysis: &PackAnalysis,
+    candidate_id: &str,
+) -> Result<PackAnalysis, ImportError> {
+    let candidate_id = candidate_id.trim();
+    if candidate_id.is_empty() {
+        return Err(invalid_entry("пустой ID кандидата"));
+    }
+    if !candidate_exists(&analysis.items, candidate_id) {
+        return Err(invalid_entry(format!(
+            "неизвестный кандидат «{candidate_id}»"
+        )));
+    }
+    review::remove_ai_verdict(path, candidate_id).map_err(map_review_error)?;
+    let current = load_current_review(path)?;
+    Ok(analysis_with_review(analysis, &current))
 }
 
 /// Removes an AI verdict from storage for a known candidate and re-runs the
@@ -202,27 +261,21 @@ pub fn clear_ai_verdict_with_options(
         return Err(invalid_entry("пустой ID кандидата"));
     }
     let analysis = load_and_analyze_with_options(path, options)?;
-    if !candidate_exists(&analysis.items, candidate_id) {
-        return Err(invalid_entry(format!(
-            "неизвестный кандидат «{candidate_id}»"
-        )));
-    }
-    review::remove_ai_verdict(path, candidate_id).map_err(map_review_error)?;
-    load_and_analyze_with_options(path, options)
+    clear_ai_verdict_with_analysis(path, &analysis, candidate_id)
 }
 
-/// Saves or replaces an AI-proposed pair of existing, distinct mods that has
-/// no exact candidate yet.
+/// Saves an AI-proposed pair of existing, distinct mods using an already
+/// loaded analysis, without re-reading jars or the index.
 #[allow(clippy::too_many_arguments)]
-pub fn save_ai_suggested_pair_with_options(
+pub fn save_ai_suggested_pair_with_analysis(
     path: &Path,
+    analysis: &PackAnalysis,
     first_mod_id: &str,
     second_mod_id: &str,
     verdict: ReviewVerdict,
     reason: &str,
     confidence: Option<OverlapConfidence>,
     category: Option<&str>,
-    options: LoadOptions<'_>,
 ) -> Result<PackAnalysis, ImportError> {
     if verdict == ReviewVerdict::Different {
         return Err(invalid_entry(
@@ -233,7 +286,6 @@ pub fn save_ai_suggested_pair_with_options(
     if reason.is_empty() {
         return Err(invalid_entry("пустое обоснование предложенной пары"));
     }
-    let analysis = load_and_analyze_with_options(path, options)?;
     let first = canonical_mod_id(&analysis.mods, first_mod_id).ok_or_else(|| {
         invalid_entry(format!("мод «{}» не найден в сборке", first_mod_id.trim()))
     })?;
@@ -269,7 +321,71 @@ pub fn save_ai_suggested_pair_with_options(
         },
     )
     .map_err(map_review_error)?;
-    load_and_analyze_with_options(path, options)
+    let current = load_current_review(path)?;
+    Ok(analysis_with_review(analysis, &current))
+}
+
+/// Saves or replaces an AI-proposed pair of existing, distinct mods that has
+/// no exact candidate yet.
+#[allow(clippy::too_many_arguments)]
+pub fn save_ai_suggested_pair_with_options(
+    path: &Path,
+    first_mod_id: &str,
+    second_mod_id: &str,
+    verdict: ReviewVerdict,
+    reason: &str,
+    confidence: Option<OverlapConfidence>,
+    category: Option<&str>,
+    options: LoadOptions<'_>,
+) -> Result<PackAnalysis, ImportError> {
+    if verdict == ReviewVerdict::Different {
+        return Err(invalid_entry(
+            "suggestedPairs не поддерживают вердикт different",
+        ));
+    }
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(invalid_entry("пустое обоснование предложенной пары"));
+    }
+    let analysis = load_and_analyze_with_options(path, options)?;
+    save_ai_suggested_pair_with_analysis(
+        path,
+        &analysis,
+        first_mod_id,
+        second_mod_id,
+        verdict,
+        reason,
+        confidence,
+        category,
+    )
+}
+
+/// Removes an AI-proposed pair using an already loaded analysis, without
+/// re-reading jars or the index.
+pub fn remove_ai_suggested_pair_with_analysis(
+    path: &Path,
+    analysis: &PackAnalysis,
+    first_mod_id: &str,
+    second_mod_id: &str,
+) -> Result<PackAnalysis, ImportError> {
+    let (first_mod_id, second_mod_id) = (first_mod_id.trim(), second_mod_id.trim());
+    if first_mod_id.is_empty()
+        || second_mod_id.is_empty()
+        || first_mod_id.eq_ignore_ascii_case(second_mod_id)
+    {
+        return Err(invalid_entry(
+            "предложенная пара должна состоять из двух разных непустых модов",
+        ));
+    }
+    let removed = review::remove_suggested_pair(path, first_mod_id, second_mod_id)
+        .map_err(map_review_error)?;
+    if !removed {
+        return Err(invalid_entry(format!(
+            "предложенная пара «{first_mod_id}» и «{second_mod_id}» не найдена"
+        )));
+    }
+    let current = load_current_review(path)?;
+    Ok(analysis_with_review(analysis, &current))
 }
 
 /// Removes an AI-proposed pair matched by its two mod ids (any order).
@@ -296,6 +412,16 @@ pub fn remove_ai_suggested_pair_with_options(
         )));
     }
     load_and_analyze_with_options(path, options)
+}
+
+fn analysis_with_review(analysis: &PackAnalysis, review: &OverlapReview) -> PackAnalysis {
+    let mut updated = analysis.clone();
+    reapply_review(&mut updated.items, &updated.mods, review);
+    updated
+}
+
+fn load_current_review(path: &Path) -> Result<OverlapReview, ImportError> {
+    review::load_current_review(path).map_err(map_review_error)
 }
 
 fn invalid_entry(message: impl Into<String>) -> ImportError {

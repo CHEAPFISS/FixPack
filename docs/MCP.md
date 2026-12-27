@@ -79,7 +79,8 @@ staged-бинарник `src-tauri/binaries/fixpack-mcp-<target-triple>`: его
 - `notifications/initialized` и другие уведомления без `id` игнорируются.
 - `ping` → `{}`.
 - `tools/list` → список инструментов со схемами аргументов.
-- `tools/call` → `{ "content": [{ "type": "text", "text": "<JSON>" }] }`; ошибки
+- `tools/call` → `{ "content": [{ "type": "text", "text": "<JSON>" }] }`; текст ответа —
+  компактный JSON без отступов и переводов строк (`serde_json::to_string`). Ошибки
   валидации/выполнения возвращаются как `isError: true` с русским текстом, ошибки
   JSON-RPC — коды `-32700` (parse), `-32600` (invalid request), `-32601` (unknown
   method), `-32602` (invalid params/unknown tool), `-32603` (internal).
@@ -89,21 +90,24 @@ staged-бинарник `src-tauri/binaries/fixpack-mcp-<target-triple>`: его
 | Инструмент | Аргументы | Назначение |
 | --- | --- | --- |
 | `open_pack` | `path`, `indexPath?` | Открыть сборку и вернуть обзор. |
-| `get_pack_overview` | — | Метаданные сборки, сводка, проблемы, статус индекса, счётчики повторов/дублей и предупреждения проверки. |
-| `list_mods` | `query?` | Список модов (фильтр по `modId`/названию/описанию). |
+| `get_pack_overview` | `issueLimit?` (0–20, по умолчанию 5) | Метаданные сборки, сводка, счётчики проблем (`issues.total`, `bySeverity`, `byKind`) и первые `issueLimit` проблем в `issues.top`, статус индекса, счётчики повторов/дублей и предупреждения проверки. Полный список проблем — через `list_issues`. |
+| `list_issues` | `severity?`, `kind?`, `modId?`, `limit?` (20, до 200), `offset?` | Проблемы анализа с фильтрами по важности (`error`/`warning`), типу (`missingDependency`, `versionMismatch`, `incompatible`, `discouraged`, `duplicateModId`, `loaderMismatch`, `unidentifiedJar`, `unreadableJar`), моду и пагинацией. |
+| `list_mods` | `query?`, `limit?` (50, до 200), `offset?` | Краткий список модов: массивы по `fields` = `modId`, `name`, `version`, `status`, `dependencies` (число зависимостей); фильтр `query` по `modId`/названию/описанию. Полный мод — `get_mod`. |
 | `get_mod` | `modId` | Мод по `modId` или ключу узла: метаданные, зависимости, связанные проблемы. |
-| `list_overlap_candidates` | `source?` (`all`/`rule`/`index`), `modId?` | Кандидаты правил/jar (`rule:<category>`) и пересечения по индексу (`index:<a>:<b>`) с причинами, сигналами и текущими вердиктами, плюс `suggestedPairs`. |
+| `list_overlap_candidates` | `source?` (`all`/`rule`/`index`), `decision?` (`all`/`unresolved`/`resolved`), `modId?`, `limit?` (20, до 200), `offset?` | Краткие кандидаты `candidates`: `candidateId` (`rule:<category>` / `index:<a>:<b>`), `confidence`, `mods` (список modId), `verdict`, `verdictSource`, для `index` — `score`; `decision` фильтрует по наличию вердикта. Плюс `suggestedPairs`. Причины, метка категории и сигналы — через `get_overlap_candidate`. |
+| `get_overlap_candidate` | `candidateId` | Детали одного кандидата: причина, общие сигналы (`sharedTags`, `sharedItemTokens`, `sharedRecipeTokens`), полный вердикт, `rejectedByAi`, `overriddenByUser`. Поддерживает `rule:…`, `index:…` и `suggested:<a>:<b>`. |
 | `set_overlap_verdict` | `candidateId`, `verdict`, `reason`, `confidence?`, `category?` | Сохранить/заменить вердикт ИИ для существующего кандидата. |
+| `set_overlap_verdicts` | `verdicts: [{ candidateId, verdict, reason, confidence?, category? }]` (1–200) | Пакетно сохранить вердикты за одну атомарную запись файла и без повторного анализа сборки. Повторяющиеся кандидаты в пакете отклоняются до записи. |
 | `clear_overlap_verdict` | `candidateId` | Удалить сохранённый вердикт ИИ кандидата. |
 | `suggest_overlap_pair` | `mods: [a, b]`, `verdict`, `reason`, `confidence?`, `category?` | Предложить пару двух разных существующих модов, которой нет среди кандидатов. |
 | `remove_suggested_pair` | `mods: [a, b]` | Удалить ранее предложенную пару (порядок модов не важен). |
-| `search_items` | `query?`, `modId?`, `tag?`, `limit?` | Поиск предметов в загруженном индексе (до 200 за вызов, по умолчанию 50); у предметов может быть поле `creativeTab`. |
-| `get_item_recipes` | `itemId`, `limit?` | Рецепты, где предмет — выход (`asOutput`) или ингредиент (`asIngredient`). |
+| `search_items` | `query?`, `modId?`, `tag?`, `creativeTab?`, `limit?` (20, до 200) | Поиск предметов в загруженном индексе; `query` ищет по `id`/названию/тегу/`creativeTab`, `creativeTab` — точный фильтр по творческой вкладке. Предметы отдаются краткими полями `id`, `name`, `modId`, `tags`, `creativeTab?`. |
+| `get_item_recipes` | `itemId`, `limit?` (20, до 200) | Рецепты, где предмет — выход (`asOutput`) или ингредиент (`asIngredient`); рецепты краткие: `id`, `recipeType`, `outputs: [{ item, count }]`, `ingredients`. |
 
 В `tools/list` инструменты размечены MCP-аннотациями `readOnlyHint`/`destructiveHint`:
 чтение сборки помечено `readOnlyHint: true`, изменение файла вердиктов
-(`set_overlap_verdict`, `clear_overlap_verdict`, `remove_suggested_pair`) —
-`destructiveHint: true`.
+(`set_overlap_verdict`, `set_overlap_verdicts`, `clear_overlap_verdict`,
+`remove_suggested_pair`) — `destructiveHint: true`.
 
 Вердикты: `same_function` (одно и то же), `different` (не одно и то же),
 `compatible_addition` (совместимое дополнение). `confidence`: `high`, `medium` или `low`.
@@ -120,7 +124,9 @@ staged-бинарник `src-tauri/binaries/fixpack-mcp-<target-triple>`: его
   `suggest_overlap_pair` отклоняется — для неё нужен `set_overlap_verdict`.
 - Ответ `set_overlap_verdict`/`clear_overlap_verdict` содержит `effective` — итоговый
   вердикт с учётом приоритета ручных решений (`source: "ai"` или `"user"`) и
-  `overriddenByUser`. Ручные решения пользователя из UI сервер не перезаписывает.
+  `overriddenByUser`. `set_overlap_verdicts` возвращает `saved` и `results` (по одному
+  `effective`/`overriddenByUser` на кандидата); пакет валидируется целиком до записи, при
+  ошибке файл не меняется. Ручные решения пользователя из UI сервер не перезаписывает.
 - `search_items`/`get_item_recipes` без загруженного индекса возвращают ошибку с
   объяснением; ошибки самого индекса не ломают открытие сборки и видны в обзоре.
 
@@ -155,11 +161,17 @@ staged-бинарник `src-tauri/binaries/fixpack-mcp-<target-triple>`: его
 
 - Если отпечаток совпал, read-only инструменты отвечают из кэша без повторного чтения jar
   и индекса.
-- Если файлы изменились (например, агент сохранил вердикт, пользователь поменял ручные
-  решения или появился индекс), анализ перевыполняется.
-- Сохранение вердиктов и предложенных пар выполняется под отдельной очередью работы, а
-  результат сразу обновляет кэш; одновременно идущие тяжёлые вызовы не выполняют анализ
-  дважды.
+- Если входы изменились снаружи (пользователь поменял ручные решения, правил
+  `fixpack-overlaps-review.json` другой программой или появился индекс), анализ
+  перевыполняется.
+- Сохранение/очистка вердиктов и предложенных пар (`set_overlap_verdict`,
+  `set_overlap_verdicts`, `clear_overlap_verdict`, `suggest_overlap_pair`,
+  `remove_suggested_pair`) выполняются под отдельной очередью работы против уже
+  закэшированного `PackAnalysis`: вердикт применяется к копии анализа через
+  `apply_review`/`reapply_review` (ручные решения сохраняются), файл пишется один раз на
+  пакет, а результат сразу обновляет кэш с новым отпечатком. Повторного чтения jar и
+  индекса при тёплом кэше нет; полный анализ выполняется только при холодном кэше.
+  Одновременно идущие тяжёлые вызовы не выполняют анализ дважды.
 - `open_pack` при ошибке не меняет уже открытую сборку. `initialize`, `ping`,
   `tools/list` и ошибки неизвестного инструмента/метода не ждут анализа и не блокируются
   на время тяжёлого вызова.
@@ -171,36 +183,53 @@ staged-бинарник `src-tauri/binaries/fixpack-mcp-<target-triple>`: его
 (например, `cp -p` или восстановление mtime из бэкапа), изменение может не заметиться до
 следующей правки; изменение только прав доступа/читаемости тоже не меняет отпечаток.
 Внутри процесса мутация вердикта сразу обновляет кэш; внешние изменения подхватываются
-следующим вызовом по новому отпечатку. Если внешний файл изменился одновременно с
-выполняющейся мутацией (между записью вердикта и повторным анализом), кэш может
-обновиться снимком до следующего изменения входа.
+следующим вызовом по новому отпечатку. Если внешний писатель изменит
+`fixpack-overlaps-review.json` одновременно с выполняющейся мутацией, его правка может
+быть перезаписана чтением-изменением-записью сервера.
 
 ### Замеры
 
-Инстанс Prism «Кайфик для димы»: 151 jar, ~191 МиБ, `fixpack-index.json` отсутствует
-(`index.available=false`), ручные решения в `config/fixpack/fixpack-overlaps-manual.json`.
-Каждый запуск — новый процесс и пустой временный `--cache-dir` (холодный первый вызов).
-Значения примерные (`~`), на загруженной машине холодный вызов колеблется в пределах
-нескольких секунд.
+Базовые замеры до этапа 1D (инстанс Prism «Кайфик для димы»: 151 jar, ~191 МиБ,
+`fixpack-index.json` отсутствует, ручные решения в
+`config/fixpack/fixpack-overlaps-manual.json`; каждый запуск — новый процесс и пустой
+временный `--cache-dir`; значения примерные):
 
 | Сценарий | debug (`[profile.dev]`) | release |
 | --- | --- | --- |
 | `initialize` | ~2 мс | ~1 мс |
-| Первый `get_pack_overview` (холодный анализ) | ~3.6 с (до оптимизаций было ~57 с на каждый вызов) | ~2.9 с |
+| Первый `get_pack_overview` (холодный анализ) | ~3.6 с | ~2.9 с |
 | Повторный `get_pack_overview` (кэш) | ~2.3 мс | ~2.7 мс |
-| `list_mods` из кэша | ~8.5 мс | ~9.3 мс |
-| `list_overlap_candidates` из кэша | ~3.1 мс | ~3.4 мс |
+| `list_mods` из кэша (полные моды до 1D) | ~8.5 мс | ~9.3 мс |
+| `list_overlap_candidates` из кэша (с сигналами до 1D) | ~3.1 мс | ~3.4 мс |
 
-Дополнительно (release):
+Во время холодного `get_pack_overview` по HTTP (`--http 127.0.0.1:<port>`):
+`GET /health` ~1.8 мс, `ping` ~0.9 мс, `tools/list` ~1.5 мс — запросы не ждут анализа.
+До 1D `set_overlap_verdict` на временной копии инстанса занимал ~2.6 с из-за двух полных
+перечитываний сборки; после 1D мутация применяется к закэшированному анализу и не
+перечитывает jar/индекс.
 
-- `set_overlap_verdict` на временной копии инстанса (симлинк на `mods`): ~2.6 с — ядро
-  перечитывает сборку для валидации кандидата и после записи файла; следующий
-  `get_pack_overview` отвечает из обновлённого кэша за ~3.5 мс.
-- Во время холодного `get_pack_overview` по HTTP (`--http 127.0.0.1:<port>`):
-  `GET /health` ~1.8 мс, `ping` ~0.9 мс, `tools/list` ~1.5 мс — запросы не ждут анализа.
+Замеры 1D (юнит-тест `brief_tool_responses_fit_token_budgets`, debug-тест, синтетическая
+сборка: 150 модов, 60 проблем, 100 кандидатов, 300 предметов, 80 рецептов; компактный
+JSON без отступов):
 
-Замеры на реальном инстансе выполнялись только read-only вызовами; вердикт записывался в
-временную копию (сам инстанс и его `config/fixpack/` не изменялись).
+| Инструмент | Размер ответа | Бюджет |
+| --- | --- | --- |
+| `list_mods` (по умолчанию: краткий, limit 50) | 2319 Б | ≤ 4 КБ |
+| `list_overlap_candidates` (по умолчанию: краткий, limit 20) | 2491 Б | ≤ 4 КБ |
+| `search_items` (`query=copper`, limit 20) | 3965 Б | ≤ 4 КБ |
+| `get_pack_overview` (по умолчанию, top 5 проблем) | 1933 Б | — |
+| `get_item_recipes` (limit 20) | 509 Б | — |
+
+Те же бюджеты проверяются для `list_mods`, `list_overlap_candidates` и `search_items` в
+`crates/fixpack-mcp`; тест `verdict_mutations_reuse_cached_analysis` подтверждает, что
+пакетное сохранение и очистка вердиктов не вызывают повторный анализ.
+
+Дополнительно release-бинарь (stdio) на синтетической сборке из 150 jar и 300 предметов
+(50 index-кандидатов), кэш прогрет: `list_mods` 2219 Б, `list_overlap_candidates` 2800 Б
+(20 из 50), `search_items` 2925 Б (20 из 300), `get_item_recipes` 453 Б,
+`get_pack_overview` 795 Б; `set_overlap_verdicts` на 2 вердикта — ~4.4 мс, следующий
+`get_pack_overview` — ~1.8 мс, `list_overlap_candidates` с `decision=resolved` — ~1.6 мс
+(чтения jar/индекса при мутации нет).
 
 ## Запасной HTTP-режим
 

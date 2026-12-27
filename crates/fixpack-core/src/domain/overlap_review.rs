@@ -122,6 +122,9 @@ pub fn canonical_candidate_id(candidate_id: &str) -> Option<String> {
     None
 }
 
+const AI_UNKNOWN_WARNING_PREFIX: &str = "Вердикты ИИ для неизвестных кандидатов";
+const AI_SUGGESTED_WARNING_PREFIX: &str = "Предложенная ИИ пара пропущена";
+
 /// Attaches AI verdicts to rule/Jaccard candidates and resolves suggested pairs.
 /// Unknown candidates, undocumented mod ids and repeated suggested mods are
 /// reported as warnings instead of failing the whole import. Suggested pairs
@@ -137,7 +140,7 @@ pub fn apply_review(
     let unknown_candidates = attach_entries(view, &review.reviews, VerdictSource::Ai);
     if unknown_candidates > 0 {
         warnings.push(format!(
-            "Вердикты ИИ для неизвестных кандидатов пропущены: {unknown_candidates}."
+            "{AI_UNKNOWN_WARNING_PREFIX} пропущены: {unknown_candidates}."
         ));
     }
 
@@ -149,11 +152,15 @@ pub fn apply_review(
             continue;
         }
         if pair.mods.len() != 2 || pair.mods.iter().any(|id| id.trim().is_empty()) {
-            warnings.push("Предложенная ИИ пара пропущена: требуется ровно два modId.".to_string());
+            warnings.push(format!(
+                "{AI_SUGGESTED_WARNING_PREFIX}: требуется ровно два modId."
+            ));
             continue;
         }
         if pair.reason.trim().is_empty() {
-            warnings.push("Предложенная ИИ пара пропущена: отсутствует обоснование.".to_string());
+            warnings.push(format!(
+                "{AI_SUGGESTED_WARNING_PREFIX}: отсутствует обоснование."
+            ));
             continue;
         }
         let Some(first_id) = pair.mods.first().map(|id| id.trim().to_ascii_lowercase()) else {
@@ -164,7 +171,7 @@ pub fn apply_review(
         };
         if first_id == second_id {
             warnings.push(format!(
-                "Предложенная ИИ пара пропущена: повторяется мод «{first_id}»."
+                "{AI_SUGGESTED_WARNING_PREFIX}: повторяется мод «{first_id}»."
             ));
             continue;
         }
@@ -173,7 +180,7 @@ pub fn apply_review(
             by_mod_id.get(second_id.as_str()),
         ) else {
             warnings.push(format!(
-                "Предложенная ИИ пара пропущена: моды «{first_id}» и «{second_id}» не найдены в сборке."
+                "{AI_SUGGESTED_WARNING_PREFIX}: моды «{first_id}» и «{second_id}» не найдены в сборке."
             ));
             continue;
         };
@@ -205,6 +212,38 @@ pub fn apply_review(
     warnings
 }
 
+/// Reapplies an edited AI review to an already analyzed view without reading
+/// jars or the index again: previous AI verdicts are dropped (user decisions
+/// stay), suggested pairs and AI warnings are rebuilt. AI entries never
+/// override user decisions.
+pub fn reapply_review(
+    view: &mut ItemIndexView,
+    mods: &[ModNode],
+    review: &OverlapReview,
+) -> Vec<String> {
+    for overlap in &mut view.functional_overlaps {
+        if matches!(
+            overlap.ai.as_ref(),
+            Some(verdict) if verdict.source == VerdictSource::Ai
+        ) {
+            overlap.ai = None;
+        }
+    }
+    for similarity in &mut view.index_similarities {
+        if matches!(
+            similarity.ai.as_ref(),
+            Some(verdict) if verdict.source == VerdictSource::Ai
+        ) {
+            similarity.ai = None;
+        }
+    }
+    view.review_warnings.retain(|warning| {
+        !warning.starts_with(AI_UNKNOWN_WARNING_PREFIX)
+            && !warning.starts_with(AI_SUGGESTED_WARNING_PREFIX)
+    });
+    apply_review(view, mods, review)
+}
+
 /// Applies user decisions on top of previously applied AI verdicts. Matching
 /// candidates get their verdict replaced; decisions are not limited to
 /// candidates the AI rejected. Unknown candidates are reported as warnings.
@@ -233,18 +272,6 @@ fn attach_entries(
             unknown_candidates += 1;
             continue;
         };
-        let verdict = AiVerdict {
-            verdict: entry.verdict,
-            reason: entry.reason.trim().to_string(),
-            confidence: entry.confidence,
-            category: entry
-                .category
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string),
-            source,
-        };
         let mut matched = false;
         if let Some(category) = canonical_id.strip_prefix("rule:") {
             if let Some(overlap) = view
@@ -252,7 +279,7 @@ fn attach_entries(
                 .iter_mut()
                 .find(|overlap| overlap.category == category)
             {
-                overlap.ai = Some(verdict);
+                attach_verdict(&mut overlap.ai, entry, source);
                 matched = true;
             }
         } else if let Some(pair) = canonical_id.strip_prefix("index:") {
@@ -262,7 +289,7 @@ fn attach_entries(
                     .iter_mut()
                     .find(|similarity| similarity_matches(similarity, first, second))
                 {
-                    similarity.ai = Some(verdict);
+                    attach_verdict(&mut similarity.ai, entry, source);
                     matched = true;
                 }
             }
@@ -272,6 +299,28 @@ fn attach_entries(
         }
     }
     unknown_candidates
+}
+
+/// AI verdicts must not hide an already attached user decision; user
+/// decisions are applied on top of AI verdicts during import.
+fn attach_verdict(slot: &mut Option<AiVerdict>, entry: &ReviewEntry, source: VerdictSource) {
+    if source == VerdictSource::Ai
+        && matches!(slot.as_ref(), Some(current) if current.source == VerdictSource::User)
+    {
+        return;
+    }
+    *slot = Some(AiVerdict {
+        verdict: entry.verdict,
+        reason: entry.reason.trim().to_string(),
+        confidence: entry.confidence,
+        category: entry
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        source,
+    });
 }
 
 fn similarity_matches(similarity: &IndexSimilarity, first: &str, second: &str) -> bool {

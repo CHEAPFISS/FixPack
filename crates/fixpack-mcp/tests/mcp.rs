@@ -89,6 +89,58 @@ fn make_fixture(path: &Path) {
     );
 }
 
+fn make_extended_fixture(path: &Path) {
+    make_fixture(path);
+    let mods_dir = path.join("minecraft/mods");
+    write_mod(
+        &mods_dir.join("gamma.jar"),
+        "gamma",
+        "Gamma Metals",
+        "Adds copper processing as well",
+    );
+    let broken_toml = r#"
+[[mods]]
+modId = "broken"
+version = "0.1.0"
+displayName = "Broken"
+description = "Не хватает зависимости"
+
+[[dependencies.broken]]
+modId = "missinglib"
+mandatory = true
+versionRange = "[1.0,2.0)"
+ordering = "NONE"
+side = "BOTH"
+"#;
+    fs::write(
+        mods_dir.join("broken.jar"),
+        jar_bytes(&[("META-INF/mods.toml", broken_toml.as_bytes())]),
+    )
+    .unwrap();
+    fs::write(
+        path.join("fixpack-index.json"),
+        r#"{
+          "schemaVersion": 1,
+          "minecraftVersion": "1.21.1",
+          "loader": {"kind": "neoforge", "version": "21.1.268"},
+          "items": [
+            {"id": "alpha:copper_ingot", "name": "Copper Ingot", "modId": "alpha", "tags": ["c:ingots", "c:copper_ingots"], "creativeTab": "alpha:metals"},
+            {"id": "alpha:copper_plate", "name": "Copper Plate", "modId": "alpha", "tags": ["c:plates", "c:copper_plates"], "creativeTab": "alpha:metals"},
+            {"id": "beta:copper_ingot", "name": "Copper Ingot", "modId": "beta", "tags": ["c:ingots", "c:copper_ingots"], "creativeTab": "beta:metals"},
+            {"id": "beta:copper_plate", "name": "Copper Plate", "modId": "beta", "tags": ["c:plates", "c:copper_plates"], "creativeTab": "beta:metals"},
+            {"id": "gamma:copper_ingot", "name": "Copper Ingot", "modId": "gamma", "tags": ["c:ingots", "c:copper_ingots"], "creativeTab": "gamma:metals"},
+            {"id": "gamma:copper_plate", "name": "Copper Plate", "modId": "gamma", "tags": ["c:plates", "c:copper_plates"], "creativeTab": "gamma:metals"}
+          ],
+          "recipes": [
+            {"id": "alpha:plate", "type": "minecraft:crafting_shaped", "outputs": [{"item": "alpha:copper_plate"}], "ingredients": ["alpha:copper_ingot", "minecraft:hammer"]},
+            {"id": "beta:plate", "type": "minecraft:crafting_shaped", "outputs": [{"item": "beta:copper_plate"}], "ingredients": ["beta:copper_ingot", "minecraft:hammer"]},
+            {"id": "gamma:plate", "type": "minecraft:crafting_shaped", "outputs": [{"item": "gamma:copper_plate"}], "ingredients": ["gamma:copper_ingot", "minecraft:hammer"]}
+          ]
+        }"#,
+    )
+    .unwrap();
+}
+
 fn call_tool(server: &McpServer, id: i64, name: &str, arguments: Value) -> Value {
     let response = server
         .handle_request(&json!({
@@ -180,10 +232,13 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     for expected in [
         "open_pack",
         "get_pack_overview",
+        "list_issues",
         "list_mods",
         "get_mod",
         "list_overlap_candidates",
+        "get_overlap_candidate",
         "set_overlap_verdict",
+        "set_overlap_verdicts",
         "clear_overlap_verdict",
         "suggest_overlap_pair",
         "remove_suggested_pair",
@@ -259,7 +314,8 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
         json!({ "query": "alpha" }),
     ));
     assert_eq!(mods["count"], 1);
-    assert_eq!(mods["mods"][0]["modId"], "alpha");
+    assert_eq!(mods["fields"][0], "modId");
+    assert_eq!(mods["mods"][0][0], "alpha");
 
     let alpha = tool_json(&call_tool(
         &server,
@@ -270,19 +326,29 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
     assert_eq!(alpha["mod"]["name"], "Alpha Metals");
 
     let candidates = tool_json(&call_tool(&server, 6, "list_overlap_candidates", json!({})));
-    let functional = candidates["functionalOverlaps"].as_array().unwrap();
+    let functional = candidates["candidates"].as_array().unwrap();
     let energy = functional
         .iter()
         .find(|candidate| candidate["candidateId"] == "rule:energy")
         .expect("energy candidate");
     assert!(energy["verdict"].is_null());
-    assert_eq!(energy["rejectedByAi"], false);
-    let similarities = candidates["indexSimilarities"].as_array().unwrap();
-    let alpha_beta = similarities
+    assert!(energy["verdictSource"].is_null());
+    let alpha_beta = functional
         .iter()
         .find(|candidate| candidate["candidateId"] == "index:alpha:beta")
         .expect("alpha beta similarity");
-    assert!(!alpha_beta["sharedTags"].as_array().unwrap().is_empty());
+    assert_eq!(alpha_beta["mods"][0], "alpha");
+    let alpha_beta_detail = tool_json(&call_tool(
+        &server,
+        61,
+        "get_overlap_candidate",
+        json!({ "candidateId": "index:alpha:beta" }),
+    ));
+    assert!(!alpha_beta_detail["sharedTags"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(alpha_beta_detail["reason"].as_str().is_some());
 
     let search = tool_json(&call_tool(
         &server,
@@ -340,16 +406,19 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
         "list_overlap_candidates",
         json!({ "source": "rule" }),
     ));
-    let energy = changed["functionalOverlaps"]
-        .as_array()
-        .unwrap()
+    let changed_list = changed["candidates"].as_array().unwrap();
+    assert!(changed_list.iter().all(|candidate| {
+        candidate["candidateId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("rule:"))
+    }));
+    let energy = changed_list
         .iter()
         .find(|candidate| candidate["candidateId"] == "rule:energy")
         .unwrap()
         .clone();
-    assert_eq!(energy["verdict"]["verdict"], "different");
-    assert_eq!(energy["rejectedByAi"], true);
-    assert!(changed["indexSimilarities"].as_array().unwrap().is_empty());
+    assert_eq!(energy["verdict"], "different");
+    assert_eq!(energy["verdictSource"], "ai");
     let stored_content = fs::read_to_string(&stored).unwrap();
     assert!(stored_content.contains("\"candidateId\": \"index:alpha:beta\""));
     assert!(stored_content.contains("\"confidence\": \"low\""));
@@ -359,13 +428,13 @@ fn mcp_protocol_tools_and_storage_roundtrip() {
         "list_overlap_candidates",
         json!({ "source": "index", "modId": "alpha" }),
     ));
-    let alpha_beta = index_only["indexSimilarities"]
+    let alpha_beta = index_only["candidates"]
         .as_array()
         .unwrap()
         .iter()
         .find(|candidate| candidate["candidateId"] == "index:alpha:beta")
         .expect("canonical index candidate id");
-    assert_eq!(alpha_beta["verdict"]["verdict"], "same_function");
+    assert_eq!(alpha_beta["verdict"], "same_function");
 
     let suggested = tool_json(&call_tool(
         &server,
@@ -541,14 +610,233 @@ fn cached_analysis_picks_up_external_manual_decisions() {
     let second = tool_json(&call_tool(&server, 2, "get_pack_overview", json!({})));
     assert_eq!(second["overlaps"]["userDecisions"], 1);
     let candidates = tool_json(&call_tool(&server, 3, "list_overlap_candidates", json!({})));
-    let energy = candidates["functionalOverlaps"]
+    let energy = candidates["candidates"]
         .as_array()
         .unwrap()
         .iter()
         .find(|candidate| candidate["candidateId"] == "rule:energy")
         .expect("energy candidate");
-    assert_eq!(energy["verdict"]["source"], "user");
-    assert_eq!(energy["overriddenByUser"], true);
+    assert_eq!(energy["verdict"], "same_function");
+    assert_eq!(energy["verdictSource"], "user");
+}
+
+#[test]
+fn mcp_pagination_filters_issues_and_batch_verdicts() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("FilterPack");
+    make_extended_fixture(&instance);
+    let server = McpServer::new(None);
+    let overview = tool_json(&call_tool(
+        &server,
+        1,
+        "open_pack",
+        json!({ "path": instance.to_string_lossy() }),
+    ));
+    assert_eq!(overview["issues"]["total"], 1);
+    assert_eq!(overview["issues"]["bySeverity"]["error"], 1);
+    assert_eq!(overview["issues"]["bySeverity"]["warning"], 0);
+    assert_eq!(overview["issues"]["byKind"]["missingDependency"], 1);
+    assert_eq!(overview["issues"]["top"].as_array().unwrap().len(), 1);
+    let overview_zero = tool_json(&call_tool(
+        &server,
+        2,
+        "get_pack_overview",
+        json!({ "issueLimit": 0 }),
+    ));
+    assert!(overview_zero["issues"]["top"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let issues = tool_json(&call_tool(
+        &server,
+        3,
+        "list_issues",
+        json!({
+            "severity": "error",
+            "kind": "missingDependency",
+            "modId": "broken"
+        }),
+    ));
+    assert_eq!(issues["total"], 1);
+    assert_eq!(issues["issues"][0]["kind"], "missingDependency");
+    let none = tool_json(&call_tool(
+        &server,
+        4,
+        "list_issues",
+        json!({ "kind": "unreadableJar" }),
+    ));
+    assert_eq!(none["total"], 0);
+    let invalid_kind = tool_error(&call_tool(
+        &server,
+        5,
+        "list_issues",
+        json!({ "kind": "nope" }),
+    ));
+    assert!(invalid_kind.contains("Неизвестный тип проблемы"));
+
+    let mods = tool_json(&call_tool(
+        &server,
+        6,
+        "list_mods",
+        json!({ "limit": 2, "offset": 1 }),
+    ));
+    assert_eq!(mods["total"], 6);
+    assert_eq!(mods["matched"], 6);
+    assert_eq!(mods["count"], 2);
+    assert_eq!(mods["fields"].as_array().unwrap().len(), 5);
+    assert!(mods["mods"][0].as_array().unwrap().len() == 5);
+    assert!(mods["mods"][0][4].is_number());
+
+    let index_page = tool_json(&call_tool(
+        &server,
+        7,
+        "list_overlap_candidates",
+        json!({ "source": "index", "limit": 2, "offset": 1 }),
+    ));
+    assert_eq!(index_page["total"], 3);
+    assert_eq!(index_page["count"], 2);
+    assert!(index_page["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|candidate| candidate.get("reason").is_none()
+            && candidate.get("sharedTags").is_none()
+            && candidate["mods"][0].is_string()));
+
+    let detail = tool_json(&call_tool(
+        &server,
+        8,
+        "get_overlap_candidate",
+        json!({ "candidateId": "index:alpha:gamma" }),
+    ));
+    assert_eq!(detail["source"], "index");
+    assert!(detail["reason"].as_str().is_some());
+    assert!(!detail["sharedTags"].as_array().unwrap().is_empty());
+
+    let batch = tool_json(&call_tool(
+        &server,
+        9,
+        "set_overlap_verdicts",
+        json!({
+            "verdicts": [
+                { "candidateId": "index:alpha:beta", "verdict": "different", "reason": "разные моды" },
+                { "candidateId": "index:alpha:gamma", "verdict": "same_function", "reason": "одинаковые предметы", "confidence": "high" }
+            ]
+        }),
+    ));
+    assert_eq!(batch["ok"], true);
+    assert_eq!(batch["saved"], 2);
+    assert_eq!(batch["results"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["results"][0]["effective"]["verdict"], "different");
+    assert_eq!(batch["results"][1]["effective"]["confidence"], "high");
+    let unresolved = tool_json(&call_tool(
+        &server,
+        10,
+        "list_overlap_candidates",
+        json!({ "source": "index", "decision": "unresolved" }),
+    ));
+    assert_eq!(unresolved["total"], 1);
+    assert_eq!(
+        unresolved["candidates"][0]["candidateId"],
+        "index:beta:gamma"
+    );
+    let resolved = tool_json(&call_tool(
+        &server,
+        11,
+        "list_overlap_candidates",
+        json!({ "source": "index", "decision": "resolved" }),
+    ));
+    assert_eq!(resolved["total"], 2);
+
+    let duplicate = tool_error(&call_tool(
+        &server,
+        12,
+        "set_overlap_verdicts",
+        json!({
+            "verdicts": [
+                { "candidateId": "index:alpha:beta", "verdict": "different", "reason": "a" },
+                { "candidateId": "index:beta:alpha", "verdict": "different", "reason": "b" }
+            ]
+        }),
+    ));
+    assert!(duplicate.contains("повторяется"));
+    let unknown = tool_error(&call_tool(
+        &server,
+        13,
+        "set_overlap_verdicts",
+        json!({
+            "verdicts": [
+                { "candidateId": "index:alpha:missing", "verdict": "different", "reason": "a" }
+            ]
+        }),
+    ));
+    assert!(unknown.contains("неизвестный кандидат"));
+    let empty = tool_error(&call_tool(
+        &server,
+        14,
+        "set_overlap_verdicts",
+        json!({ "verdicts": [] }),
+    ));
+    assert!(empty.contains("не может быть пустым"));
+
+    let cleared = tool_json(&call_tool(
+        &server,
+        15,
+        "clear_overlap_verdict",
+        json!({ "candidateId": "index:alpha:beta" }),
+    ));
+    assert!(cleared["effective"].is_null());
+    let resolved_after = tool_json(&call_tool(
+        &server,
+        16,
+        "list_overlap_candidates",
+        json!({ "source": "index", "decision": "resolved" }),
+    ));
+    assert_eq!(resolved_after["total"], 1);
+
+    let items = tool_json(&call_tool(
+        &server,
+        17,
+        "search_items",
+        json!({ "creativeTab": "gamma:metals" }),
+    ));
+    assert_eq!(items["total"], 2);
+    assert!(items["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["creativeTab"] == "gamma:metals"));
+    let empty_items = tool_json(&call_tool(
+        &server,
+        18,
+        "search_items",
+        json!({ "creativeTab": "missing:tab" }),
+    ));
+    assert_eq!(empty_items["total"], 0);
+    let search = tool_json(&call_tool(
+        &server,
+        19,
+        "search_items",
+        json!({ "modId": "alpha", "tag": "c:ingots" }),
+    ));
+    assert_eq!(search["total"], 1);
+
+    let recipes = tool_json(&call_tool(
+        &server,
+        20,
+        "get_item_recipes",
+        json!({ "itemId": "alpha:copper_plate" }),
+    ));
+    assert_eq!(recipes["asOutput"]["recipes"][0]["id"], "alpha:plate");
+    assert!(recipes["asOutput"]["recipes"][0].get("modId").is_none());
+    let ingredient = tool_json(&call_tool(
+        &server,
+        21,
+        "get_item_recipes",
+        json!({ "itemId": "gamma:copper_ingot" }),
+    ));
+    assert_eq!(ingredient["asIngredient"]["total"], 1);
 }
 
 fn http_request(address: std::net::SocketAddr, request: &str) -> (String, String) {
