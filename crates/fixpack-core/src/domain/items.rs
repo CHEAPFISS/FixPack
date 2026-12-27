@@ -285,7 +285,7 @@ const CATEGORIES: &[Category] = &[
             "immersiveengineering",
             "createaddition",
         ],
-        keywords: &["energy", "electric", "generator"],
+        keywords: &["energy", "electric"],
         reason: "моды добавляют параллельные энергосистемы и генераторы",
     },
     Category {
