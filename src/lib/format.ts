@@ -8,14 +8,21 @@ import type {
 
 export const loaderLabels: Record<LoaderKind, string> = {
   fabric: "Fabric",
+  forge: "Forge",
   neoforge: "NeoForge",
   unknown: "Загрузчик неизвестен",
 };
 
 export const loaderShortLabels: Record<LoaderKind, string> = {
   fabric: "Fabric",
+  forge: "Forge",
   neoforge: "NeoForge",
   unknown: "?",
+};
+
+export const environmentLabels: Record<string, string> = {
+  client: "Клиентский",
+  server: "Серверный",
 };
 
 export const formatLabels: Record<PackFormat, string> = {

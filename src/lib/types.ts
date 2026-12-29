@@ -3,7 +3,7 @@
  * in sync whenever a Rust struct/enum is renamed or gains a field.
  */
 
-export type LoaderKind = "fabric" | "neoforge" | "unknown";
+export type LoaderKind = "fabric" | "forge" | "neoforge" | "unknown";
 
 export type PackFormat =
   | "instance"
@@ -62,6 +62,7 @@ export interface ModNode {
   description: string | null;
   authors: string[];
   loader: LoaderKind;
+  environment: string | null;
   fileName: string;
   provides: string[];
   status: ModStatus;

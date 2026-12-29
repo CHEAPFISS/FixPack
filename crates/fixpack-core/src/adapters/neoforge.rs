@@ -47,8 +47,13 @@ fn default_dependency_type() -> String {
 }
 
 /// Parses all declared mods. Unknown dependency `type` defaults to required;
-/// an empty `versionRange` becomes `*`.
-pub fn parse(content: &str, jar_version: Option<&str>) -> Result<Vec<ModDescriptor>, String> {
+/// an empty `versionRange` becomes `*`. `loader` marks the descriptors as
+/// Forge or NeoForge depending on which metadata file and pack selected them.
+pub fn parse(
+    content: &str,
+    jar_version: Option<&str>,
+    loader: LoaderKind,
+) -> Result<Vec<ModDescriptor>, String> {
     let content = content.trim_start_matches('\u{feff}');
     let parsed: ModsToml =
         toml::from_str(content).map_err(|e| format!("некорректный mods.toml: {e}"))?;
@@ -104,7 +109,8 @@ pub fn parse(content: &str, jar_version: Option<&str>) -> Result<Vec<ModDescript
             version,
             description,
             authors,
-            loader: LoaderKind::NeoForge,
+            loader,
+            environment: None,
             dependencies,
             provides: Vec::new(),
             fingerprint: Default::default(),
@@ -177,7 +183,7 @@ side = "BOTH"
 
     #[test]
     fn parses_full_metadata_with_jar_version() {
-        let mods = parse(SAMPLE, Some("2.5.0")).expect("must parse");
+        let mods = parse(SAMPLE, Some("2.5.0"), LoaderKind::NeoForge).expect("must parse");
         assert_eq!(mods.len(), 1);
         let mod_info = &mods[0];
         assert_eq!(mod_info.id, "example-neo");
@@ -186,6 +192,7 @@ side = "BOTH"
         assert_eq!(mod_info.description.as_deref(), Some("A test mod."));
         assert_eq!(mod_info.authors, vec!["Alice", "Bob"]);
         assert_eq!(mod_info.loader, LoaderKind::NeoForge);
+        assert_eq!(mod_info.environment, None);
         assert_eq!(mod_info.dependencies.len(), 3);
 
         let neo = &mod_info.dependencies[0];
@@ -207,13 +214,19 @@ side = "BOTH"
 
     #[test]
     fn unknown_jar_version_placeholder() {
-        let mods = parse(SAMPLE, None).expect("must parse");
+        let mods = parse(SAMPLE, None, LoaderKind::NeoForge).expect("must parse");
         assert_eq!(mods[0].version, "unknown");
     }
 
     #[test]
+    fn applies_requested_loader() {
+        let mods = parse(SAMPLE, None, LoaderKind::Forge).expect("must parse");
+        assert_eq!(mods[0].loader, LoaderKind::Forge);
+    }
+
+    #[test]
     fn rejects_empty_and_broken_toml() {
-        assert!(parse("modLoader = \"javafml\"", None).is_err());
-        assert!(parse("[[mods]\nmodId = \"x\"", None).is_err());
+        assert!(parse("modLoader = \"javafml\"", None, LoaderKind::NeoForge).is_err());
+        assert!(parse("[[mods]\nmodId = \"x\"", None, LoaderKind::NeoForge).is_err());
     }
 }

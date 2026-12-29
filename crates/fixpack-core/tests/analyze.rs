@@ -249,6 +249,417 @@ versionRange = "[1.21.1,1.22)"
 }
 
 #[test]
+fn forge_instance_builtin_versions_and_loader_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("ForgePack");
+    fs::create_dir_all(&instance).unwrap();
+    write_instance(
+        &instance,
+        r#"{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.minecraftforge","version":"47.2.0"}"#,
+    );
+    let mods_dir = instance.join("minecraft/mods");
+
+    write_jar(
+        &mods_dir.join("forge.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "forgemod"
+version = "1.0.0"
+
+[[dependencies.forgemod]]
+modId = "forge"
+type = "required"
+versionRange = "[47,)"
+
+[[dependencies.forgemod]]
+modId = "minecraft"
+type = "required"
+versionRange = "[1.20.1,1.21)"
+"#,
+        )],
+    );
+    write_jar(
+        &mods_dir.join("fabric-intruder.jar"),
+        &[(
+            "fabric.mod.json",
+            r#"{"id":"intruder","name":"Intruder","version":"1.0.0"}"#,
+        )],
+    );
+
+    let analysis = load_and_analyze(&instance).unwrap();
+    assert_eq!(analysis.pack.format, PackFormat::Instance);
+    assert_eq!(analysis.pack.loader, LoaderKind::Forge);
+    assert_eq!(analysis.pack.loader_version.as_deref(), Some("47.2.0"));
+    assert_eq!(analysis.pack.minecraft_version.as_deref(), Some("1.20.1"));
+
+    let forge_mod = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "forgemod")
+        .unwrap();
+    assert_eq!(forge_mod.loader, LoaderKind::Forge);
+    assert_eq!(forge_mod.status, ModStatus::Ok);
+    assert!(forge_mod
+        .dependencies
+        .iter()
+        .all(|dep| dep.builtin && dep.satisfied == Some(true)));
+
+    let intruder = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "intruder")
+        .unwrap();
+    assert_eq!(intruder.status, ModStatus::Error);
+
+    let kinds: Vec<IssueKind> = analysis.issues.iter().map(|issue| issue.kind).collect();
+    assert_eq!(kinds, vec![IssueKind::LoaderMismatch]);
+    assert!(analysis.issues[0].message.contains("Fabric"));
+    assert!(analysis.issues[0].message.contains("Forge"));
+}
+
+#[test]
+fn neoforge_1_20_1_forge_dependency_resolves_without_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("NeoForge1201");
+    fs::create_dir_all(&instance).unwrap();
+    write_instance(
+        &instance,
+        r#"{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.neoforged","version":"47.1.106"}"#,
+    );
+    let mods_dir = instance.join("minecraft/mods");
+    write_jar(
+        &mods_dir.join("fixpack_export.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "fixpack_export"
+version = "0.2.0"
+
+[[dependencies.fixpack_export]]
+modId = "forge"
+type = "required"
+versionRange = "[47,)"
+
+[[dependencies.fixpack_export]]
+modId = "minecraft"
+type = "required"
+versionRange = "[1.20.1,1.20.2)"
+"#,
+        )],
+    );
+
+    let analysis = load_and_analyze(&instance).unwrap();
+    assert_eq!(analysis.pack.loader, LoaderKind::NeoForge);
+    let node = &analysis.mods[0];
+    assert_eq!(node.loader, LoaderKind::NeoForge);
+    assert_eq!(node.status, ModStatus::Ok);
+    let forge_dep = node
+        .dependencies
+        .iter()
+        .find(|dep| dep.mod_id == "forge")
+        .unwrap();
+    assert!(forge_dep.builtin);
+    assert_eq!(forge_dep.satisfied, Some(true));
+    assert!(
+        analysis.issues.is_empty(),
+        "unexpected issues: {:?}",
+        analysis.issues
+    );
+}
+
+#[test]
+fn neoforge_1_21_legacy_forge_mod_is_loader_mismatch_without_version_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("NeoForge121");
+    fs::create_dir_all(&instance).unwrap();
+    write_instance(
+        &instance,
+        r#"{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1.268"}"#,
+    );
+    let mods_dir = instance.join("minecraft/mods");
+    write_jar(
+        &mods_dir.join("forge.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "forgemod"
+version = "1.0.0"
+
+[[dependencies.forgemod]]
+modId = "forge"
+type = "required"
+versionRange = "[47,)"
+"#,
+        )],
+    );
+    write_jar(
+        &mods_dir.join("neo.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "neomod"
+version = "1.0.0"
+
+[[dependencies.neomod]]
+modId = "neoforge"
+type = "required"
+versionRange = "[21.1,)"
+"#,
+        )],
+    );
+
+    let analysis = load_and_analyze(&instance).unwrap();
+    assert_eq!(analysis.pack.loader, LoaderKind::NeoForge);
+    let forge_mod = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "forgemod")
+        .unwrap();
+    assert_eq!(forge_mod.loader, LoaderKind::Forge);
+    assert_eq!(forge_mod.status, ModStatus::Error);
+    let forge_dep = &forge_mod.dependencies[0];
+    assert!(forge_dep.builtin);
+    assert_eq!(forge_dep.satisfied, None);
+
+    let neo_mod = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "neomod")
+        .unwrap();
+    assert_eq!(neo_mod.loader, LoaderKind::NeoForge);
+    assert_eq!(neo_mod.status, ModStatus::Ok);
+    assert_eq!(neo_mod.dependencies[0].satisfied, Some(true));
+
+    assert_eq!(
+        analysis
+            .issues
+            .iter()
+            .map(|issue| issue.kind)
+            .collect::<Vec<_>>(),
+        vec![IssueKind::LoaderMismatch]
+    );
+    let issue = &analysis.issues[0];
+    assert!(issue.message.contains("Forge"));
+    assert!(issue.message.contains("NeoForge"));
+}
+
+#[test]
+fn dependency_kind_controls_legacy_toml_loader_in_modern_neoforge() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("NeoForgeKind");
+    fs::create_dir_all(&instance).unwrap();
+    write_instance(
+        &instance,
+        r#"{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1.268"}"#,
+    );
+    let mods_dir = instance.join("minecraft/mods");
+    write_jar(
+        &mods_dir.join("neo.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "neomod"
+version = "1.0.0"
+
+[[dependencies.neomod]]
+modId = "neoforge"
+type = "required"
+versionRange = "[21.1,)"
+
+[[dependencies.neomod]]
+modId = "forge"
+type = "incompatible"
+versionRange = "[47,)"
+"#,
+        )],
+    );
+    write_jar(
+        &mods_dir.join("forge.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "forgemod"
+version = "1.0.0"
+
+[[dependencies.forgemod]]
+modId = "forge"
+type = "required"
+versionRange = "[47,)"
+
+[[dependencies.forgemod]]
+modId = "neoforge"
+type = "optional"
+versionRange = "[21.1,)"
+"#,
+        )],
+    );
+
+    let analysis = load_and_analyze(&instance).unwrap();
+    let neo_mod = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "neomod")
+        .unwrap();
+    assert_eq!(neo_mod.loader, LoaderKind::NeoForge);
+    assert_eq!(neo_mod.status, ModStatus::Ok);
+
+    let forge_mod = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "forgemod")
+        .unwrap();
+    assert_eq!(forge_mod.loader, LoaderKind::Forge);
+    assert_eq!(forge_mod.status, ModStatus::Error);
+
+    let issues: Vec<_> = analysis
+        .issues
+        .iter()
+        .map(|issue| (issue.kind, issue.mod_keys.clone()))
+        .collect();
+    assert_eq!(issues.len(), 1, "{:?}", analysis.issues);
+    assert_eq!(issues[0].0, IssueKind::LoaderMismatch);
+    assert_eq!(issues[0].1, vec![forge_mod.key.clone()]);
+}
+
+#[test]
+fn legacy_forge_dependency_in_fabric_pack_is_loader_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("FabricPack");
+    fs::create_dir_all(&instance).unwrap();
+    write_instance(
+        &instance,
+        r#"{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.fabricmc.fabric-loader","version":"0.16.10"}"#,
+    );
+    let mods_dir = instance.join("minecraft/mods");
+    write_jar(
+        &mods_dir.join("forge.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "forgemod"
+version = "1.0.0"
+
+[[dependencies.forgemod]]
+modId = "forge"
+type = "required"
+versionRange = "[47,)"
+"#,
+        )],
+    );
+
+    let analysis = load_and_analyze(&instance).unwrap();
+    assert_eq!(analysis.pack.loader, LoaderKind::Fabric);
+    let node = &analysis.mods[0];
+    assert_eq!(node.loader, LoaderKind::NeoForge);
+    assert_eq!(node.status, ModStatus::Error);
+    assert_eq!(
+        analysis
+            .issues
+            .iter()
+            .map(|issue| issue.kind)
+            .collect::<Vec<_>>(),
+        vec![IssueKind::LoaderMismatch]
+    );
+}
+
+#[test]
+fn unknown_loader_legacy_mods_toml_stays_neoforge_unless_forge_marker() {
+    let temp = tempfile::tempdir().unwrap();
+    let mods_dir = temp.path().join("mods");
+    fs::create_dir_all(&mods_dir).unwrap();
+    write_jar(
+        &mods_dir.join("legacy.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "legacymod"
+version = "1.0.0"
+"#,
+        )],
+    );
+    write_jar(
+        &mods_dir.join("marked.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "markedmod"
+version = "1.0.0"
+
+[[dependencies.markedmod]]
+modId = "forge"
+type = "required"
+versionRange = "[47,)"
+"#,
+        )],
+    );
+
+    let analysis = load_and_analyze(&mods_dir).unwrap();
+    assert_eq!(analysis.pack.loader, LoaderKind::Unknown);
+    let legacy = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "legacymod")
+        .unwrap();
+    assert_eq!(legacy.loader, LoaderKind::NeoForge);
+    let marked = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "markedmod")
+        .unwrap();
+    assert_eq!(marked.loader, LoaderKind::Forge);
+}
+
+#[test]
+fn fabric_environment_is_exposed_in_analysis() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("FabricEnv");
+    fs::create_dir_all(&instance).unwrap();
+    write_instance(
+        &instance,
+        r#"{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.fabricmc.fabric-loader","version":"0.16.10"}"#,
+    );
+    let mods_dir = instance.join("minecraft/mods");
+    write_jar(
+        &mods_dir.join("client.jar"),
+        &[(
+            "fabric.mod.json",
+            r#"{"id":"clientmod","name":"Client Mod","version":"1.0.0","environment":"client"}"#,
+        )],
+    );
+    write_jar(
+        &mods_dir.join("common.jar"),
+        &[(
+            "fabric.mod.json",
+            r#"{"id":"commonmod","name":"Common Mod","version":"1.0.0","environment":"*"}"#,
+        )],
+    );
+
+    let analysis = load_and_analyze(&instance).unwrap();
+    let client = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "clientmod")
+        .unwrap();
+    assert_eq!(client.environment.as_deref(), Some("client"));
+    let common = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "commonmod")
+        .unwrap();
+    assert_eq!(common.environment.as_deref(), Some("*"));
+}
+
+#[test]
 fn mods_folder_provides_and_plain_folder_detection() {
     let temp = tempfile::tempdir().unwrap();
     let mods_dir = temp.path().join("mods");

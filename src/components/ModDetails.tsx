@@ -1,5 +1,6 @@
 import {
   dependencyKindLabels,
+  environmentLabels,
   issueKindLabels,
   loaderLabels,
   modStatusLabels,
@@ -23,6 +24,10 @@ export function ModDetails({
   onSelectMod,
 }: ModDetailsProps) {
   const relatedIssues = issues.filter((issue) => issue.modKeys.includes(mod.key));
+  const environmentLabel =
+    mod.environment && mod.environment !== "*"
+      ? (environmentLabels[mod.environment] ?? mod.environment)
+      : null;
 
   return (
     <aside className="details-panel">
@@ -48,6 +53,12 @@ export function ModDetails({
           <span>Загрузчик</span>
           <span>{loaderLabels[mod.loader]}</span>
         </div>
+        {environmentLabel && (
+          <div className="detail-row">
+            <span>Среда</span>
+            <span>{environmentLabel}</span>
+          </div>
+        )}
         <div className="detail-row">
           <span>Файл</span>
           <span className="mono wrap">{mod.fileName}</span>

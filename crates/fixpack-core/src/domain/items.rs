@@ -1276,6 +1276,7 @@ mod tests {
             description: description.map(str::to_string),
             authors: Vec::new(),
             loader: super::super::metadata::LoaderKind::NeoForge,
+            environment: None,
             file_name: format!("{mod_id}.jar"),
             provides: Vec::new(),
             status: super::super::analysis::ModStatus::Ok,

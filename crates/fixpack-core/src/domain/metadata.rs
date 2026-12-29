@@ -9,6 +9,7 @@ use super::version::VersionRange;
 #[serde(rename_all = "lowercase")]
 pub enum LoaderKind {
     Fabric,
+    Forge,
     NeoForge,
     Unknown,
 }
@@ -17,6 +18,7 @@ impl LoaderKind {
     pub fn label(self) -> &'static str {
         match self {
             LoaderKind::Fabric => "Fabric",
+            LoaderKind::Forge => "Forge",
             LoaderKind::NeoForge => "NeoForge",
             LoaderKind::Unknown => "Неизвестно",
         }
@@ -79,6 +81,8 @@ pub struct ModDescriptor {
     pub description: Option<String>,
     pub authors: Vec<String>,
     pub loader: LoaderKind,
+    /// Fabric `environment` field (`*`, `client`, `server`); `None` for other loaders.
+    pub environment: Option<String>,
     pub dependencies: Vec<Dependency>,
     pub provides: Vec<String>,
     pub fingerprint: JarFingerprint,

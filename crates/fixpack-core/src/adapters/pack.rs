@@ -39,10 +39,12 @@ pub fn load_pack(path: &Path, cache_dir: Option<&Path>) -> Result<LoadedPack, Pa
     }
 
     let resolved = detect_directory(path)?;
+    let neoforge_47 = resolved.info.neoforge_is_legacy_47();
     let mut failed = Vec::new();
     let (mods, bundled) = load_mods(
         &resolved.mods_dir,
         resolved.info.loader,
+        neoforge_47,
         cache_dir,
         &mut failed,
     )?;
@@ -154,8 +156,7 @@ fn detect_archive(path: &Path) -> PackLoadError {
     ))
 }
 
-/// Reads loader and Minecraft versions from `mmc-pack.json`. Forge
-/// (`net.minecraftforge`) is not mapped yet and stays `Unknown`.
+/// Reads loader and Minecraft versions from `mmc-pack.json`.
 fn read_instance_components(path: &Path) -> Result<InstanceComponents, PackLoadError> {
     let content = fs::read_to_string(path)
         .map_err(|e| PackLoadError::Io(format!("{}: {e}", path.display())))?;
@@ -186,6 +187,10 @@ fn read_instance_components(path: &Path) -> Result<InstanceComponents, PackLoadE
                 result.loader = LoaderKind::NeoForge;
                 result.loader_version = version;
             }
+            "net.minecraftforge" => {
+                result.loader = LoaderKind::Forge;
+                result.loader_version = version;
+            }
             "net.fabricmc.fabric-loader" => {
                 result.loader = LoaderKind::Fabric;
                 result.loader_version = version;
@@ -208,6 +213,7 @@ struct InstanceComponents {
 fn load_mods(
     mods_dir: &Path,
     loader: LoaderKind,
+    neoforge_47: bool,
     cache_dir: Option<&Path>,
     failed: &mut Vec<FailedModFile>,
 ) -> Result<(Vec<PackMod>, Vec<BundledMod>), PackLoadError> {
@@ -231,7 +237,7 @@ fn load_mods(
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| jar_path.display().to_string());
-        match jar::read_jar(&jar_path, preferred_loader, cache_dir) {
+        match jar::read_jar(&jar_path, preferred_loader, neoforge_47, cache_dir) {
             Ok(contents) if contents.top.is_empty() => {
                 // Wrapper jars (e.g. `*-all.jar`, `*-standalone.jar`) carry no metadata
                 // of their own: expose the mods they bundle as regular top-level mods.

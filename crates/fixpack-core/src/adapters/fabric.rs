@@ -73,6 +73,7 @@ pub fn parse(content: &str) -> Result<ModDescriptor, String> {
         description: description_field(object),
         authors: authors_field(object),
         loader: LoaderKind::Fabric,
+        environment: text_field(object, "environment"),
         dependencies,
         provides,
         fingerprint: Default::default(),
@@ -219,6 +220,16 @@ mod tests {
             .find(|dep| dep.mod_id == "optmod")
             .expect("recommends dependency");
         assert_eq!(recommended.kind, DependencyKind::Optional);
+    }
+
+    #[test]
+    fn parses_environment_and_preserves_unknown_values() {
+        let client = parse(r#"{"id":"clientmod","environment":"client"}"#).unwrap();
+        assert_eq!(client.environment.as_deref(), Some("client"));
+        let unknown = parse(r#"{"id":"oddmod","environment":"custom"}"#).unwrap();
+        assert_eq!(unknown.environment.as_deref(), Some("custom"));
+        let absent = parse(r#"{"id":"plainmod"}"#).unwrap();
+        assert_eq!(absent.environment, None);
     }
 
     #[test]

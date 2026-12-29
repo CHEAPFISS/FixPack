@@ -489,6 +489,7 @@ fn version_warning(pack: &PackInfo, index: &ItemIndex) -> Option<String> {
     if let Some(index_loader) = &index.loader {
         let expected = match pack.loader {
             LoaderKind::NeoForge => Some("neoforge"),
+            LoaderKind::Forge => Some("forge"),
             LoaderKind::Fabric => Some("fabric"),
             LoaderKind::Unknown => None,
         };

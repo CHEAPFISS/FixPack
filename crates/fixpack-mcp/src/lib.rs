@@ -2218,6 +2218,7 @@ mod tests {
                 description: Some("Длинное описание мода для проверки краткой выдачи. ".repeat(4)),
                 authors: vec!["Author One".to_string(), "Author Two".to_string()],
                 loader: LoaderKind::NeoForge,
+                environment: None,
                 file_name: format!("{mod_id}-1.2.3-beta+build.456.jar"),
                 provides: Vec::new(),
                 status: ModStatus::Ok,

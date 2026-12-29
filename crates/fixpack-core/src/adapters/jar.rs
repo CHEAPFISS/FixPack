@@ -21,7 +21,7 @@ use crate::domain::version::{parse_fabric_range, parse_maven_range};
 const MAX_NESTING_DEPTH: usize = 5;
 const MAX_NESTED_JAR_SIZE: u64 = 128 * 1024 * 1024;
 const MAX_METADATA_SIZE: u64 = 16 * 1024 * 1024;
-const JAR_CACHE_VERSION: u32 = 2;
+const JAR_CACHE_VERSION: u32 = 4;
 
 #[derive(Debug)]
 pub enum JarError {
@@ -49,26 +49,28 @@ pub struct JarContents {
 /// used as a fallback if parsing the preferred file fails.
 ///
 /// With `cache_dir` the parsed result is cached under
-/// `<cache_dir>/jars/<sha1>-<loader>.json`, keyed by the file content and the
-/// preferred loader; cache failures never break loading.
+/// `<cache_dir>/jars/<sha1>-<loader>.json`, keyed by the file content, the
+/// preferred loader and the NeoForge era (`neoforge` vs `neoforge-47`);
+/// cache failures never break loading.
 pub fn read_jar(
     path: &Path,
     preferred_loader: Option<LoaderKind>,
+    neoforge_47: bool,
     cache_dir: Option<&Path>,
 ) -> Result<JarContents, JarError> {
     let Some(cache_dir) = cache_dir else {
         let file = File::open(path).map_err(|e| JarError::Unreadable(e.to_string()))?;
-        return read_jar_from_file(file, preferred_loader);
+        return read_jar_from_file(file, preferred_loader, neoforge_47);
     };
 
     let mut file = File::open(path).map_err(|e| JarError::Unreadable(e.to_string()))?;
-    let cache_path = jar_cache_path(&mut file, cache_dir, preferred_loader)?;
+    let cache_path = jar_cache_path(&mut file, cache_dir, preferred_loader, neoforge_47)?;
     if let Some(contents) = read_cached_jar(&cache_path) {
         return Ok(contents);
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|e| JarError::Unreadable(e.to_string()))?;
-    let contents = read_jar_from_file(file, preferred_loader)?;
+    let contents = read_jar_from_file(file, preferred_loader, neoforge_47)?;
     write_cached_jar(&cache_path, &contents);
     Ok(contents)
 }
@@ -76,13 +78,22 @@ pub fn read_jar(
 fn read_jar_from_file<R: Read + Seek>(
     file: R,
     preferred_loader: Option<LoaderKind>,
+    neoforge_47: bool,
 ) -> Result<JarContents, JarError> {
     let mut archive = ZipArchive::new(file).map_err(|e| JarError::Unreadable(e.to_string()))?;
 
-    let (top, paths) = read_own_mods(&mut archive, preferred_loader)?;
+    let (top, paths) = read_own_mods(&mut archive, preferred_loader, neoforge_47)?;
     let mut nested = Vec::new();
     if !paths.is_empty() {
-        collect_nested(&mut archive, &paths, "", 0, preferred_loader, &mut nested);
+        collect_nested(
+            &mut archive,
+            &paths,
+            "",
+            0,
+            preferred_loader,
+            neoforge_47,
+            &mut nested,
+        );
     }
 
     if top.is_empty() && nested.is_empty() {
@@ -97,6 +108,7 @@ fn jar_cache_path(
     file: &mut File,
     cache_dir: &Path,
     preferred_loader: Option<LoaderKind>,
+    neoforge_47: bool,
 ) -> Result<PathBuf, JarError> {
     let mut hasher = Sha1::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -111,6 +123,8 @@ fn jar_cache_path(
     }
     let loader = match preferred_loader {
         Some(LoaderKind::Fabric) => "fabric",
+        Some(LoaderKind::Forge) => "forge",
+        Some(LoaderKind::NeoForge) if neoforge_47 => "neoforge-47",
         Some(LoaderKind::NeoForge) => "neoforge",
         Some(LoaderKind::Unknown) | None => "default",
     };
@@ -145,6 +159,8 @@ struct CachedMod {
     description: Option<String>,
     authors: Vec<String>,
     loader: LoaderKind,
+    #[serde(default)]
+    environment: Option<String>,
     dependencies: Vec<CachedDependency>,
     provides: Vec<String>,
     fingerprint: JarFingerprint,
@@ -206,6 +222,7 @@ impl CachedMod {
             description: descriptor.description.clone(),
             authors: descriptor.authors.clone(),
             loader: descriptor.loader,
+            environment: descriptor.environment.clone(),
             dependencies: descriptor
                 .dependencies
                 .iter()
@@ -228,6 +245,7 @@ impl CachedMod {
             description,
             authors,
             loader,
+            environment,
             dependencies,
             provides,
             fingerprint,
@@ -255,6 +273,7 @@ impl CachedMod {
             description,
             authors,
             loader,
+            environment,
             dependencies,
             provides,
             fingerprint,
@@ -292,12 +311,13 @@ fn write_cached_jar(path: &Path, contents: &JarContents) {
 fn read_own_mods<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     preferred_loader: Option<LoaderKind>,
+    neoforge_47: bool,
 ) -> Result<(Vec<ModDescriptor>, Vec<String>), JarError> {
     let fabric_content = read_entry_text(archive, "fabric.mod.json")?;
-    let toml_content = match read_entry_text(archive, "META-INF/neoforge.mods.toml")? {
-        Some(content) => Some(content),
-        None => read_entry_text(archive, "META-INF/mods.toml")?,
-    };
+    let neoforge_toml = read_entry_text(archive, "META-INF/neoforge.mods.toml")?;
+    let legacy_toml = read_entry_text(archive, "META-INF/mods.toml")?;
+    let (toml_content, toml_source) =
+        select_toml_metadata(neoforge_toml, legacy_toml, preferred_loader);
     let manifest = read_entry_text(archive, "META-INF/MANIFEST.MF")?;
     let jar_version = manifest
         .as_deref()
@@ -306,8 +326,10 @@ fn read_own_mods<R: Read + Seek>(
     let mut top = parse_own_mods(
         fabric_content.as_deref(),
         toml_content.as_deref(),
+        toml_source,
         jar_version.as_deref(),
         preferred_loader,
+        neoforge_47,
     )?;
     if !top.is_empty() {
         let fingerprint = jar_fingerprint(archive);
@@ -320,23 +342,65 @@ fn read_own_mods<R: Read + Seek>(
     Ok((top, paths))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TomlSource {
+    NeoForge,
+    Legacy,
+}
+
+/// `neoforge.mods.toml` is always NeoForge; legacy `mods.toml` is shared.
+/// A Forge pack picks `mods.toml` even when both files are present.
+fn select_toml_metadata(
+    neoforge_toml: Option<String>,
+    legacy_toml: Option<String>,
+    preferred_loader: Option<LoaderKind>,
+) -> (Option<String>, TomlSource) {
+    match (neoforge_toml, legacy_toml) {
+        (Some(_), Some(legacy)) if preferred_loader == Some(LoaderKind::Forge) => {
+            (Some(legacy), TomlSource::Legacy)
+        }
+        (Some(neo), _) => (Some(neo), TomlSource::NeoForge),
+        (None, Some(legacy)) => (Some(legacy), TomlSource::Legacy),
+        (None, None) => (None, TomlSource::NeoForge),
+    }
+}
+
 fn parse_own_mods(
     fabric_content: Option<&str>,
     toml_content: Option<&str>,
+    toml_source: TomlSource,
     jar_version: Option<&str>,
     preferred_loader: Option<LoaderKind>,
+    neoforge_47: bool,
 ) -> Result<Vec<ModDescriptor>, JarError> {
     let parse_fabric = |text: &str| {
         fabric::parse(text)
             .map(|descriptor| vec![descriptor])
             .map_err(JarError::Unidentified)
     };
-    let parse_toml =
-        |text: &str| neoforge::parse(text, jar_version).map_err(JarError::Unidentified);
+    let parse_toml = |text: &str| {
+        let mut descriptors = neoforge::parse(text, jar_version, LoaderKind::NeoForge)
+            .map_err(JarError::Unidentified)?;
+        // `META-INF/mods.toml` is shared. A Forge pack always selects Forge; a
+        // NeoForge pack keeps NeoForge unless a mod only declares `forge` on the
+        // modern (20.2+/21.x) NeoForge line, where that dependency means Forge.
+        // Unknown/Fabric pack loaders keep the legacy heuristic.
+        if toml_source == TomlSource::Legacy {
+            for descriptor in &mut descriptors {
+                if is_forge_metadata(descriptor, preferred_loader, neoforge_47) {
+                    descriptor.loader = LoaderKind::Forge;
+                }
+            }
+        }
+        Ok(descriptors)
+    };
 
     match (fabric_content, toml_content) {
         (Some(fabric_text), Some(toml_text)) => {
-            if preferred_loader == Some(LoaderKind::NeoForge) {
+            if matches!(
+                preferred_loader,
+                Some(LoaderKind::NeoForge | LoaderKind::Forge)
+            ) {
                 parse_toml(toml_text).or_else(|_| parse_fabric(fabric_text))
             } else {
                 parse_fabric(fabric_text).or_else(|_| parse_toml(toml_text))
@@ -345,6 +409,31 @@ fn parse_own_mods(
         (Some(fabric_text), None) => parse_fabric(fabric_text),
         (None, Some(toml_text)) => parse_toml(toml_text),
         (None, None) => Ok(Vec::new()),
+    }
+}
+
+/// Only a required dependency identifies the loader a jar was built for;
+/// optional/incompatible/discouraged entries are just declarations about other
+/// mods and must not affect loader classification.
+fn has_required_dependency(descriptor: &ModDescriptor, mod_id: &str) -> bool {
+    descriptor.dependencies.iter().any(|dependency| {
+        dependency.mod_id == mod_id && dependency.kind == DependencyKind::Required
+    })
+}
+
+fn is_forge_metadata(
+    descriptor: &ModDescriptor,
+    preferred_loader: Option<LoaderKind>,
+    neoforge_47: bool,
+) -> bool {
+    let has_forge = has_required_dependency(descriptor, "forge");
+    match preferred_loader {
+        Some(LoaderKind::Forge) => true,
+        Some(LoaderKind::NeoForge) => {
+            has_forge && !has_required_dependency(descriptor, "neoforge") && !neoforge_47
+        }
+        None | Some(LoaderKind::Unknown) => has_forge,
+        Some(LoaderKind::Fabric) => false,
     }
 }
 
@@ -404,6 +493,7 @@ fn collect_nested<R: Read + Seek>(
     prefix: &str,
     depth: usize,
     preferred_loader: Option<LoaderKind>,
+    neoforge_47: bool,
     out: &mut Vec<NestedMod>,
 ) {
     if depth >= MAX_NESTING_DEPTH {
@@ -437,7 +527,7 @@ fn collect_nested<R: Read + Seek>(
         };
 
         let inner_paths = if let Ok((descriptors, inner_paths)) =
-            read_own_mods(&mut nested_archive, preferred_loader)
+            read_own_mods(&mut nested_archive, preferred_loader, neoforge_47)
         {
             for descriptor in descriptors {
                 out.push(NestedMod {
@@ -456,6 +546,7 @@ fn collect_nested<R: Read + Seek>(
                 &nested_path,
                 depth + 1,
                 preferred_loader,
+                neoforge_47,
                 out,
             );
         }
@@ -768,7 +859,7 @@ mod tests {
         let bytes = test_jar(&[
             (
                 "fabric.mod.json",
-                r#"{"id":"example","name":"Cached Example","version":"1.0.0","depends":{"lib":">=1.2.0"}}"#,
+                r#"{"id":"example","name":"Cached Example","version":"1.0.0","environment":"client","depends":{"lib":">=1.2.0"}}"#,
             ),
             (
                 "assets/example/lang/en_us.json",
@@ -782,8 +873,9 @@ mod tests {
             crate::adapters::sha1::sha1_hex(&bytes)
         ));
 
-        let first = read_jar(&jar_path, None, Some(&cache_dir)).unwrap();
+        let first = read_jar(&jar_path, None, false, Some(&cache_dir)).unwrap();
         assert_eq!(first.top[0].name, "Cached Example");
+        assert_eq!(first.top[0].environment.as_deref(), Some("client"));
         assert_eq!(
             first.top[0].fingerprint.lang_keys,
             vec!["item.example.lang_key"]
@@ -798,22 +890,23 @@ mod tests {
             Some(false)
         );
         let cached = fs::read_to_string(&cache_path).unwrap();
-        assert!(cached.contains("\"cacheVersion\":2"));
+        assert!(cached.contains("\"cacheVersion\":4"));
+        assert!(cached.contains("\"environment\":\"client\""));
         assert!(cached.contains("\"langKeys\":[\"item.example.lang_key\"]"));
 
         // A modified cache entry proves the second call reads the cache.
         fs::write(&cache_path, cached.replace("Cached Example", "From Cache")).unwrap();
-        let cached_result = read_jar(&jar_path, None, Some(&cache_dir)).unwrap();
+        let cached_result = read_jar(&jar_path, None, false, Some(&cache_dir)).unwrap();
         assert_eq!(cached_result.top[0].name, "From Cache");
 
-        // An old cache (version 1 without langKeys) is ignored and rewritten.
+        // An older cache (version 3 without the NeoForge-era classification)
+        // is ignored and rewritten.
         let stale = cached
-            .replace("\"cacheVersion\":2", "\"cacheVersion\":1")
-            .replace(",\"langKeys\":[\"item.example.lang_key\"]", "");
+            .replace("\"cacheVersion\":4", "\"cacheVersion\":3")
+            .replace("Cached Example", "Old Cache");
         assert_ne!(stale, cached);
-        assert!(!stale.contains("langKeys"));
         fs::write(&cache_path, stale).unwrap();
-        let refreshed = read_jar(&jar_path, None, Some(&cache_dir)).unwrap();
+        let refreshed = read_jar(&jar_path, None, false, Some(&cache_dir)).unwrap();
         assert_eq!(refreshed.top[0].name, "Cached Example");
         assert_eq!(
             refreshed.top[0].fingerprint.lang_keys,
@@ -821,11 +914,11 @@ mod tests {
         );
         assert!(fs::read_to_string(&cache_path)
             .unwrap()
-            .contains("\"cacheVersion\":2"));
+            .contains("\"cacheVersion\":4"));
 
         // A corrupt cache file is ignored and rewritten from the jar.
         fs::write(&cache_path, "broken").unwrap();
-        let second = read_jar(&jar_path, None, Some(&cache_dir)).unwrap();
+        let second = read_jar(&jar_path, None, false, Some(&cache_dir)).unwrap();
         assert_eq!(second.top[0].name, "Cached Example");
         assert!(fs::read_to_string(&cache_path)
             .unwrap()
@@ -846,10 +939,159 @@ mod tests {
         fs::write(&jar_path, &bytes).unwrap();
         let cache_dir = temp.path().join("cache");
 
-        let default = read_jar(&jar_path, None, Some(&cache_dir)).unwrap();
+        let default = read_jar(&jar_path, None, false, Some(&cache_dir)).unwrap();
         assert_eq!(default.top[0].id, "fabricmod");
-        let neoforge = read_jar(&jar_path, Some(LoaderKind::NeoForge), Some(&cache_dir)).unwrap();
+        let neoforge = read_jar(
+            &jar_path,
+            Some(LoaderKind::NeoForge),
+            false,
+            Some(&cache_dir),
+        )
+        .unwrap();
         assert_eq!(neoforge.top[0].id, "neomod");
+        let neoforge_47 = read_jar(
+            &jar_path,
+            Some(LoaderKind::NeoForge),
+            true,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert_eq!(neoforge_47.top[0].id, "neomod");
+        let names: Vec<String> = fs::read_dir(cache_dir.join("jars"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(names.iter().any(|name| name.ends_with("-neoforge.json")));
+        assert!(names.iter().any(|name| name.ends_with("-neoforge-47.json")));
+    }
+
+    #[test]
+    fn jar_cache_key_distinguishes_neoforge_era() {
+        let temp = tempfile::tempdir().unwrap();
+        let jar_path = temp.path().join("marker.jar");
+        let bytes = test_jar(&[(
+            "META-INF/mods.toml",
+            "[[mods]]\nmodId = \"markedmod\"\nversion = \"1.0.0\"\n\n[[dependencies.markedmod]]\nmodId = \"forge\"\ntype = \"required\"\nversionRange = \"[47,)\"\n",
+        )]);
+        fs::write(&jar_path, &bytes).unwrap();
+        let cache_dir = temp.path().join("cache");
+
+        let modern = read_jar(
+            &jar_path,
+            Some(LoaderKind::NeoForge),
+            false,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert_eq!(modern.top[0].loader, LoaderKind::Forge);
+        let legacy = read_jar(
+            &jar_path,
+            Some(LoaderKind::NeoForge),
+            true,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert_eq!(legacy.top[0].loader, LoaderKind::NeoForge);
         assert_eq!(fs::read_dir(cache_dir.join("jars")).unwrap().count(), 2);
+        let modern_again = read_jar(
+            &jar_path,
+            Some(LoaderKind::NeoForge),
+            false,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert_eq!(modern_again.top[0].loader, LoaderKind::Forge);
+    }
+
+    #[test]
+    fn legacy_mods_toml_loader_depends_on_pack_and_forge_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = test_jar(&[(
+            "META-INF/mods.toml",
+            "[[mods]]\nmodId = \"legacymod\"\nversion = \"1.0.0\"\n",
+        )]);
+        let legacy_path = temp.path().join("legacy.jar");
+        fs::write(&legacy_path, legacy).unwrap();
+
+        let unknown = read_jar(&legacy_path, None, false, None).unwrap();
+        assert_eq!(unknown.top[0].loader, LoaderKind::NeoForge);
+        let forge_pack = read_jar(&legacy_path, Some(LoaderKind::Forge), false, None).unwrap();
+        assert_eq!(forge_pack.top[0].loader, LoaderKind::Forge);
+
+        let forge_marker = test_jar(&[(
+            "META-INF/mods.toml",
+            "[[mods]]\nmodId = \"markedmod\"\nversion = \"1.0.0\"\n\n[[dependencies.markedmod]]\nmodId = \"forge\"\ntype = \"required\"\nversionRange = \"[47,)\"\n",
+        )]);
+        let marker_path = temp.path().join("marker.jar");
+        fs::write(&marker_path, forge_marker).unwrap();
+        let marked_unknown = read_jar(&marker_path, None, false, None).unwrap();
+        assert_eq!(marked_unknown.top[0].loader, LoaderKind::Forge);
+        let marked_unknown_explicit =
+            read_jar(&marker_path, Some(LoaderKind::Unknown), false, None).unwrap();
+        assert_eq!(marked_unknown_explicit.top[0].loader, LoaderKind::Forge);
+        let marked_neoforge_47 =
+            read_jar(&marker_path, Some(LoaderKind::NeoForge), true, None).unwrap();
+        assert_eq!(marked_neoforge_47.top[0].loader, LoaderKind::NeoForge);
+        let marked_neoforge =
+            read_jar(&marker_path, Some(LoaderKind::NeoForge), false, None).unwrap();
+        assert_eq!(marked_neoforge.top[0].loader, LoaderKind::Forge);
+        let marked_fabric = read_jar(&marker_path, Some(LoaderKind::Fabric), false, None).unwrap();
+        assert_eq!(marked_fabric.top[0].loader, LoaderKind::NeoForge);
+        let marked_forge = read_jar(&marker_path, Some(LoaderKind::Forge), false, None).unwrap();
+        assert_eq!(marked_forge.top[0].loader, LoaderKind::Forge);
+
+        let neoforge_marker = test_jar(&[(
+            "META-INF/mods.toml",
+            "[[mods]]\nmodId = \"neomarked\"\nversion = \"1.0.0\"\n\n[[dependencies.neomarked]]\nmodId = \"neoforge\"\ntype = \"required\"\nversionRange = \"[21.1,)\"\n",
+        )]);
+        let neo_marker_path = temp.path().join("neo_marker.jar");
+        fs::write(&neo_marker_path, neoforge_marker).unwrap();
+        let modern_neo =
+            read_jar(&neo_marker_path, Some(LoaderKind::NeoForge), false, None).unwrap();
+        assert_eq!(modern_neo.top[0].loader, LoaderKind::NeoForge);
+
+        let dual = test_jar(&[
+            (
+                "META-INF/neoforge.mods.toml",
+                "[[mods]]\nmodId = \"neomod\"\nversion = \"1.0.0\"\n",
+            ),
+            (
+                "META-INF/mods.toml",
+                "[[mods]]\nmodId = \"forgemod\"\nversion = \"1.0.0\"\n",
+            ),
+        ]);
+        let dual_path = temp.path().join("dual.jar");
+        fs::write(&dual_path, dual).unwrap();
+        let prefer_forge = read_jar(&dual_path, Some(LoaderKind::Forge), false, None).unwrap();
+        assert_eq!(prefer_forge.top[0].id, "forgemod");
+        assert_eq!(prefer_forge.top[0].loader, LoaderKind::Forge);
+        let prefer_neo = read_jar(&dual_path, Some(LoaderKind::NeoForge), false, None).unwrap();
+        assert_eq!(prefer_neo.top[0].id, "neomod");
+        assert_eq!(prefer_neo.top[0].loader, LoaderKind::NeoForge);
+    }
+
+    #[test]
+    fn legacy_mods_toml_loader_ignores_non_required_dependency_kinds() {
+        let temp = tempfile::tempdir().unwrap();
+        let non_required_forge = test_jar(&[(
+            "META-INF/mods.toml",
+            "[[mods]]\nmodId = \"neomod\"\nversion = \"1.0.0\"\n\n[[dependencies.neomod]]\nmodId = \"neoforge\"\ntype = \"required\"\nversionRange = \"[21.1,)\"\n\n[[dependencies.neomod]]\nmodId = \"forge\"\ntype = \"incompatible\"\nversionRange = \"[47,)\"\n\n[[dependencies.neomod]]\nmodId = \"forge\"\ntype = \"optional\"\nversionRange = \"*\"\n",
+        )]);
+        let non_required_path = temp.path().join("neomod.jar");
+        fs::write(&non_required_path, non_required_forge).unwrap();
+        let modern = read_jar(&non_required_path, Some(LoaderKind::NeoForge), false, None).unwrap();
+        assert_eq!(modern.top[0].loader, LoaderKind::NeoForge);
+
+        let mixed = test_jar(&[(
+            "META-INF/mods.toml",
+            "[[mods]]\nmodId = \"forgemod\"\nversion = \"1.0.0\"\n\n[[dependencies.forgemod]]\nmodId = \"forge\"\ntype = \"required\"\nversionRange = \"[47,)\"\n\n[[dependencies.forgemod]]\nmodId = \"neoforge\"\ntype = \"optional\"\nversionRange = \"[21.1,)\"\n",
+        )]);
+        let mixed_path = temp.path().join("forgemod.jar");
+        fs::write(&mixed_path, mixed).unwrap();
+        let modern = read_jar(&mixed_path, Some(LoaderKind::NeoForge), false, None).unwrap();
+        assert_eq!(modern.top[0].loader, LoaderKind::Forge);
+        let legacy = read_jar(&mixed_path, Some(LoaderKind::NeoForge), true, None).unwrap();
+        assert_eq!(legacy.top[0].loader, LoaderKind::NeoForge);
     }
 }

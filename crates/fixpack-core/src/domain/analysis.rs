@@ -55,6 +55,8 @@ pub struct ModNode {
     pub description: Option<String>,
     pub authors: Vec<String>,
     pub loader: LoaderKind,
+    /// Fabric `environment` (`client`/`server`/`*`); `None` when unknown or not Fabric.
+    pub environment: Option<String>,
     pub file_name: String,
     pub provides: Vec<String>,
     pub status: ModStatus,
@@ -577,6 +579,7 @@ fn new_node(index: usize, pack_mod: &super::pack::PackMod) -> ModNode {
         description: descriptor.description.clone(),
         authors: descriptor.authors.clone(),
         loader: descriptor.loader,
+        environment: descriptor.environment.clone(),
         file_name: pack_mod.file_name.clone(),
         provides: descriptor.provides.clone(),
         status: ModStatus::Ok,
@@ -713,11 +716,20 @@ fn bundled_owner(
 fn builtin_version(mod_id: &str, pack: &PackInfo) -> Option<Option<String>> {
     match mod_id {
         "minecraft" => Some(pack.minecraft_version.clone()),
-        "neoforge" | "forge" => Some(if pack.loader == LoaderKind::NeoForge {
+        "neoforge" => Some(if pack.loader == LoaderKind::NeoForge {
             pack.loader_version.clone()
         } else {
             None
         }),
+        // NeoForge 1.20.1 (47.x) mods declare a `forge` dependency and resolve it
+        // against the `neoforge` component. Modern NeoForge has no Forge alias.
+        "forge" => Some(
+            if pack.loader == LoaderKind::Forge || pack.neoforge_is_legacy_47() {
+                pack.loader_version.clone()
+            } else {
+                None
+            },
+        ),
         "fabricloader" | "fabric-loader" => Some(if pack.loader == LoaderKind::Fabric {
             pack.loader_version.clone()
         } else {
@@ -758,7 +770,9 @@ fn builtin_range_matches(
 fn builtin_label(mod_id: &str, pack: &PackInfo) -> String {
     match mod_id {
         "minecraft" => "Minecraft".to_string(),
-        "neoforge" | "forge" if pack.loader == LoaderKind::NeoForge => "NeoForge".to_string(),
+        "neoforge" if pack.loader == LoaderKind::NeoForge => "NeoForge".to_string(),
+        "forge" if pack.neoforge_is_legacy_47() => "NeoForge".to_string(),
+        "forge" if pack.loader == LoaderKind::Forge => "Forge".to_string(),
         "fabricloader" | "fabric-loader" if pack.loader == LoaderKind::Fabric => {
             "Fabric Loader".to_string()
         }
