@@ -72,10 +72,10 @@ fn write_fixture_mods(instance: &Path) {
         "Adds electricity to Create",
     );
     write_mod(
-        &mods_dir.join("generatoraccelerator2.jar"),
-        "generatoraccelerator2",
-        "Generator Accelerator 2",
-        "Accelerates generators",
+        &mods_dir.join("energyaccelerator2.jar"),
+        "energyaccelerator2",
+        "Energy Accelerator 2",
+        "Accelerates energy generation",
     );
     write_mod(
         &mods_dir.join("alpha.jar"),
@@ -129,6 +129,7 @@ fn applies_stored_review_and_warns_about_unknown_entries() {
     assert_eq!(ai.verdict, ReviewVerdict::Different);
     assert_eq!(ai.reason, "разные задачи");
     assert_eq!(ai.confidence, Some(OverlapConfidence::High));
+    assert_eq!(energy.recommendation, "Отклонено ИИ как разные функции");
 
     let similarity = analysis
         .items
@@ -140,12 +141,17 @@ fn applies_stored_review_and_warns_about_unknown_entries() {
         similarity.ai.as_ref().map(|ai| ai.verdict),
         Some(ReviewVerdict::SameFunction)
     );
+    assert_eq!(
+        similarity.recommendation,
+        "ИИ подтвердил одинаковую функцию — оставьте один из модов"
+    );
 
     assert_eq!(analysis.items.suggested_overlaps.len(), 1);
     let suggested = &analysis.items.suggested_overlaps[0];
     assert_eq!(suggested.mods[0].mod_id, "alpha");
     assert_eq!(suggested.mods[1].mod_id, "createaddition");
     assert_eq!(suggested.verdict, ReviewVerdict::SameFunction);
+    assert_eq!(suggested.recommendation, "Проверьте пару — предложено ИИ");
     assert!(analysis
         .items
         .review_warnings
@@ -248,6 +254,10 @@ fn saves_ai_verdicts_and_suggested_pairs_through_application() {
         .find(|overlap| overlap.category == "energy")
         .expect("energy overlap");
     assert!(energy.ai.is_none());
+    assert_eq!(
+        energy.recommendation,
+        "Проверьте, не дублируют ли моды энергосистемы и генераторы"
+    );
     let after_clear = fs::read_to_string(&stored).unwrap();
     assert!(!after_clear.contains("\"candidateId\": \"rule:energy\""));
     assert!(after_clear.contains("\"candidateId\": \"index:alpha:beta\""));
@@ -402,6 +412,10 @@ fn manual_decisions_override_ai_verdicts() {
     assert_eq!(verdict.verdict, ReviewVerdict::SameFunction);
     assert_eq!(verdict.reason, "Пользователь: оба про энергию");
     assert_eq!(verdict.source, VerdictSource::User);
+    assert_eq!(
+        energy.recommendation,
+        "Вы подтвердили одинаковую функцию — оставьте один из модов"
+    );
 
     let similarity = analysis
         .items
@@ -413,12 +427,47 @@ fn manual_decisions_override_ai_verdicts() {
     assert_eq!(ai.verdict, ReviewVerdict::SameFunction);
     assert_eq!(ai.reason, "ИИ: общая медь");
     assert_eq!(ai.source, VerdictSource::Ai);
+    assert_eq!(
+        similarity.recommendation,
+        "ИИ подтвердил одинаковую функцию — оставьте один из модов"
+    );
 
     assert!(analysis
         .items
         .review_warnings
         .iter()
         .any(|warning| warning.contains("Ручные решения для неизвестных кандидатов")));
+}
+
+#[test]
+fn manual_verdicts_use_user_recommendation_texts() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("ManualRecommendationPack");
+    make_instance(&instance);
+    write_fixture_mods(&instance);
+
+    let analysis =
+        save_overlap_decision(&instance, "rule:energy", Some(ReviewVerdict::Different)).unwrap();
+    let energy = analysis
+        .items
+        .functional_overlaps
+        .iter()
+        .find(|overlap| overlap.category == "energy")
+        .expect("energy overlap");
+    assert_eq!(energy.recommendation, "Вы отклонили как разные функции");
+
+    let analysis =
+        save_overlap_decision(&instance, "rule:energy", Some(ReviewVerdict::SameFunction)).unwrap();
+    let energy = analysis
+        .items
+        .functional_overlaps
+        .iter()
+        .find(|overlap| overlap.category == "energy")
+        .expect("energy overlap");
+    assert_eq!(
+        energy.recommendation,
+        "Вы подтвердили одинаковую функцию — оставьте один из модов"
+    );
 }
 
 #[test]

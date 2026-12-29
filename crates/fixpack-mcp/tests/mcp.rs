@@ -72,8 +72,8 @@ fn make_fixture(path: &Path) {
     write_mod(
         &mods_dir.join("generatoraccelerator2.jar"),
         "generatoraccelerator2",
-        "Generator Accelerator 2",
-        "Accelerates generators",
+        "Energy Accelerator 2",
+        "Accelerates energy generation",
     );
     write_mod(
         &mods_dir.join("alpha.jar"),

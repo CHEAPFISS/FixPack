@@ -157,6 +157,7 @@ export interface SuggestedOverlap {
   verdict: ReviewVerdict;
   confidence: OverlapConfidence;
   reason: string;
+  recommendation: string;
   category: string | null;
 }
 
@@ -168,6 +169,7 @@ export interface FunctionalOverlap {
   confidence: OverlapConfidence;
   mods: ModRef[];
   reason: string;
+  recommendation: string;
   ai: AiVerdict | null;
 }
 
@@ -179,6 +181,7 @@ export interface IndexSimilarity {
   sharedItemTokens: string[];
   sharedRecipeTokens: string[];
   reason: string;
+  recommendation: string;
   ai: AiVerdict | null;
 }
 

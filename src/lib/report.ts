@@ -72,7 +72,9 @@ export function buildReport(analysis: PackAnalysis): Report {
       const ai = overlap.ai
         ? ` [${verdictLabel(overlap.ai.verdict, overlap.ai.source)}${overlap.ai.reason ? `: ${overlap.ai.reason}` : ""}]`
         : "";
-      lines.push(`- **${overlap.label}** [${confidence}]: ${modNames} — ${overlap.reason}${ai}`);
+      lines.push(
+        `- **${overlap.label}** [${confidence}]: ${modNames} — ${overlap.reason}${ai}; рекомендация: ${overlap.recommendation}`,
+      );
     }
   }
   lines.push("");
@@ -100,7 +102,7 @@ export function buildReport(analysis: PackAnalysis): Report {
         ? ` [${verdictLabel(similarity.ai.verdict, similarity.ai.source)}${similarity.ai.reason ? `: ${similarity.ai.reason}` : ""}]`
         : "";
       lines.push(
-        `- [${confidence}, ${score}%] ${modNames} — ${similarity.reason}${ai}`,
+        `- [${confidence}, ${score}%] ${modNames} — ${similarity.reason}${ai}; рекомендация: ${similarity.recommendation}`,
       );
     }
     if (items.indexSimilarities.length > MAX_REPORT_GROUPS) {
@@ -129,7 +131,7 @@ export function buildReport(analysis: PackAnalysis): Report {
       const confidence =
         overlapConfidenceLabels[suggested.confidence] ?? suggested.confidence;
       lines.push(
-        `- [${verdictLabel(suggested.verdict, "ai")}, ${confidence}] ${modNames} — ${suggested.reason || "без обоснования"}`,
+        `- [${verdictLabel(suggested.verdict, "ai")}, ${confidence}] ${modNames} — ${suggested.reason || "без обоснования"}; рекомендация: ${suggested.recommendation}`,
       );
     }
     if (items.suggestedOverlaps.length > MAX_REPORT_GROUPS) {

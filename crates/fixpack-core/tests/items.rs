@@ -114,6 +114,7 @@ fn loads_index_and_finds_duplicates_and_functional_overlaps() {
         .find(|overlap| overlap.category == "minimap")
         .expect("minimap overlap expected");
     assert_eq!(minimap.confidence, OverlapConfidence::High);
+    assert_eq!(minimap.recommendation, "Оставьте одну мини-карту");
     assert_eq!(minimap.mods.len(), 2);
     assert!(!items.functional_overlaps.iter().any(|overlap| overlap
         .mods
@@ -344,5 +345,9 @@ fn index_similarities_find_only_related_mods() {
     assert!(pair.shared_item_tokens.contains(&"copper".to_string()));
     assert!(!pair.shared_recipe_tokens.is_empty());
     assert!(pair.reason.contains("данным индекса"));
+    assert_eq!(
+        pair.recommendation,
+        "Проверьте вручную, не версии ли это одного мода или форка"
+    );
     assert_eq!(pair.mods[0].key, "alpha.jar#0");
 }

@@ -329,6 +329,9 @@ export function OverlapsTab({
                   </span>
                 </div>
                 <p className="overlap-reason">{overlap.reason}</p>
+                <p className="overlap-reason">
+                  <strong>Рекомендация:</strong> {overlap.recommendation}
+                </p>
                 <AiVerdictRow ai={overlap.ai} />
                 <DecisionControls
                   candidateId={candidateId}
@@ -377,6 +380,9 @@ export function OverlapsTab({
                     </div>
                   </div>
                   <p className="overlap-reason">{item.reason || "Обоснование не указано."}</p>
+                  <p className="overlap-reason">
+                    <strong>Рекомендация:</strong> {item.recommendation}
+                  </p>
                   {item.category && <div className="muted">Категория: {item.category}</div>}
                   <div className="overlap-mods">
                     {item.mods.map((mod) => (
@@ -428,6 +434,9 @@ export function OverlapsTab({
                       </div>
                     </div>
                     <p className="overlap-reason">{similarity.reason}</p>
+                    <p className="overlap-reason">
+                      <strong>Рекомендация:</strong> {similarity.recommendation}
+                    </p>
                     <AiVerdictRow ai={similarity.ai} />
                     {candidateId && (
                       <DecisionControls

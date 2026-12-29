@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::analysis::ModNode;
-use super::overlap_review::{AiVerdict, SuggestedOverlap};
+use super::overlap_review::{AiVerdict, ReviewVerdict, SuggestedOverlap, VerdictSource};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,6 +120,7 @@ pub struct FunctionalOverlap {
     pub confidence: OverlapConfidence,
     pub mods: Vec<ModRef>,
     pub reason: String,
+    pub recommendation: String,
     pub ai: Option<AiVerdict>,
 }
 
@@ -139,6 +140,7 @@ pub struct IndexSimilarity {
     pub shared_item_tokens: Vec<String>,
     pub shared_recipe_tokens: Vec<String>,
     pub reason: String,
+    pub recommendation: String,
     /// AI verdict for this pair, if an imported review covered it.
     pub ai: Option<AiVerdict>,
 }
@@ -182,6 +184,7 @@ struct Category {
     known_ids: &'static [&'static str],
     keywords: &'static [&'static str],
     reason: &'static str,
+    recommendation: &'static str,
 }
 
 /// Rule catalog: `known_ids` match the exact modId, `keywords` match whole
@@ -191,9 +194,24 @@ const CATEGORIES: &[Category] = &[
         id: "renderer",
         label: "Рендерер / графика",
         curated: true,
-        known_ids: &["sodium", "embeddium", "rubidium", "magnesium", "optifine"],
-        keywords: &["sodium", "embeddium", "rubidium", "magnesium", "optifine"],
+        known_ids: &[
+            "sodium",
+            "embeddium",
+            "rubidium",
+            "magnesium",
+            "optifine",
+            "vulkanmod",
+        ],
+        keywords: &[
+            "sodium",
+            "embeddium",
+            "rubidium",
+            "magnesium",
+            "optifine",
+            "vulkanmod",
+        ],
         reason: "моды заменяют один и тот же рендерер; вместе обычно конфликтуют",
+        recommendation: "Используйте только один рендер-мод",
     },
     Category {
         id: "shaders",
@@ -202,14 +220,22 @@ const CATEGORIES: &[Category] = &[
         known_ids: &["iris", "oculus", "optifine"],
         keywords: &["iris", "oculus"],
         reason: "моды загружают шейдеры через один и тот же конвейер рендера",
+        recommendation: "Используйте только один загрузчик шейдеров",
     },
     Category {
         id: "minimap",
         label: "Мини-карта",
         curated: true,
-        known_ids: &["xaerominimap", "journeymap", "voxelmap", "antiqueatlas"],
+        known_ids: &[
+            "xaerominimap",
+            "journeymap",
+            "voxelmap",
+            "antiqueatlas",
+            "antique_atlas",
+        ],
         keywords: &["minimap", "journeymap", "voxelmap"],
         reason: "моды показывают карту/мини-карту и часто дублируют друг друга",
+        recommendation: "Оставьте одну мини-карту",
     },
     Category {
         id: "storage",
@@ -221,14 +247,20 @@ const CATEGORIES: &[Category] = &[
             "functionalstorage",
             "toms_storage",
             "colossalchests",
+            "ironchest",
+            "ae2",
+            "appliedenergistics2",
+            "refinedstorage",
         ],
         keywords: &[
             "storagedrawers",
             "functionalstorage",
             "tomsstorage",
             "sophisticatedstorage",
+            "ironchest",
         ],
         reason: "моды добавляют альтернативные системы хранения предметов",
+        recommendation: "Оставьте одну систему хранения или разнесите функционал",
     },
     Category {
         id: "backpacks",
@@ -239,9 +271,11 @@ const CATEGORIES: &[Category] = &[
             "travelersbackpack",
             "improvedbackpacks",
             "backpacked",
+            "inmis",
         ],
-        keywords: &["travelersbackpack", "sophisticatedbackpacks"],
+        keywords: &["travelersbackpack", "sophisticatedbackpacks", "inmis"],
         reason: "моды добавляют переносные рюкзаки с пересекающимся функционалом",
+        recommendation: "Оставьте один мод рюкзаков",
     },
     Category {
         id: "sorting",
@@ -252,26 +286,45 @@ const CATEGORIES: &[Category] = &[
             "inventoryprofilesnext",
             "itemscroller",
             "mousewheelie",
+            "inventorytweak",
+            "mousetweaks",
+            "inventoryessentials",
+            "sort_it_out",
+            "kiss",
         ],
-        keywords: &["inventorysorter", "inventoryprofiles", "itemscroller"],
+        keywords: &[
+            "inventorysorter",
+            "inventoryprofiles",
+            "itemscroller",
+            "mousetweaks",
+            "inventoryessentials",
+        ],
         reason: "моды автоматизируют сортировку/перемещение предметов в инвентаре",
+        recommendation: "Оставьте один мод сортировки инвентаря",
     },
     Category {
         id: "recipe_viewer",
         label: "Просмотр рецептов (JEI/REI/EMI)",
         curated: true,
-        known_ids: &["jei", "rei", "emi"],
+        known_ids: &["jei", "rei", "emi", "roughlyenoughitems"],
         keywords: &["jei", "roughlyenoughitems", "emi"],
         reason:
             "моды показывают один и тот же список рецептов и предметов; вместе обычно конфликтуют",
+        recommendation: "Оставьте один просмотрщик рецептов (JEI, REI или EMI)",
     },
     Category {
         id: "voice_chat",
         label: "Голосовой чат",
         curated: false,
-        known_ids: &["simplevoicechat", "plasmo_voice", "voicechat"],
-        keywords: &["voicechat", "voice_chat"],
+        known_ids: &[
+            "simplevoicechat",
+            "plasmovoice",
+            "plasmo_voice",
+            "voicechat",
+        ],
+        keywords: &["voicechat", "voice_chat", "plasmovoice", "plasmo_voice"],
         reason: "моды добавляют собственный голосовой чат",
+        recommendation: "Оставьте один мод голосового чата",
     },
     Category {
         id: "energy",
@@ -284,9 +337,16 @@ const CATEGORIES: &[Category] = &[
             "powah",
             "immersiveengineering",
             "createaddition",
+            "modern_industrialization",
+            "oritech",
+            "justdirethings",
+            "fluxnetworks",
+            "bigreactors",
+            "draconicevolution",
         ],
-        keywords: &["energy", "electric"],
+        keywords: &["energy", "electric", "electricity"],
         reason: "моды добавляют параллельные энергосистемы и генераторы",
+        recommendation: "Проверьте, не дублируют ли моды энергосистемы и генераторы",
     },
     Category {
         id: "tech",
@@ -302,9 +362,16 @@ const CATEGORIES: &[Category] = &[
             "ae2",
             "appliedenergistics2",
             "refinedstorage",
+            "modern_industrialization",
+            "oritech",
+            "justdirethings",
+            "pneumaticcraft",
+            "computercraft",
+            "ad_astra",
         ],
         keywords: &["factory", "automation", "machine", "conveyor", "industrial"],
         reason: "моды добавляют машины и автоматизацию с пересекающимися ролями",
+        recommendation: "Проверьте пересечение машин и автоматизации вручную",
     },
     Category {
         id: "food",
@@ -314,11 +381,15 @@ const CATEGORIES: &[Category] = &[
             "farmersdelight",
             "pamhc2foodextended",
             "pamhc2crops",
+            "pamhc2foodcore",
             "crockpot",
             "brewinandchewin",
+            "kaleidoscope_cookery",
+            "cookingforblockheads",
         ],
-        keywords: &["food", "cooking", "crop", "farming"],
+        keywords: &["food", "cooking", "crop", "farming", "cookery"],
         reason: "моды добавляют еду, культуры и кулинарию; часто дублируют рецепты",
+        recommendation: "Проверьте, не дублируют ли моды еду и рецепты",
     },
     Category {
         id: "combat",
@@ -330,9 +401,14 @@ const CATEGORIES: &[Category] = &[
             "bettercombat",
             "iceandfire",
             "cataclysm",
+            "spartanweaponry",
+            "apotheosis",
+            "mowziesmobs",
+            "tacz",
         ],
-        keywords: &["weapon", "combat", "sword"],
+        keywords: &["weapon", "combat", "sword", "swords", "guns"],
         reason: "моды меняют боевую систему или добавляют пересекающееся оружие",
+        recommendation: "Проверьте, не конфликтуют ли боевые механики",
     },
     Category {
         id: "magic",
@@ -344,9 +420,14 @@ const CATEGORIES: &[Category] = &[
             "botania",
             "bloodmagic",
             "occultism",
+            "malum",
+            "hexcasting",
+            "psi",
+            "forbidden_arcanus",
         ],
-        keywords: &["magic", "spell", "mana", "ritual"],
+        keywords: &["magic", "spell", "spells", "mana", "ritual"],
         reason: "моды добавляют параллельные магические системы",
+        recommendation: "Проверьте, не дублируют ли моды магические системы",
     },
     Category {
         id: "decoration",
@@ -358,41 +439,80 @@ const CATEGORIES: &[Category] = &[
             "macawsbridges",
             "handcrafted",
             "supplementaries",
+            "blockus",
+            "another_furniture",
+            "twigs",
+            "pfm",
+            "justoutdoorstuffs",
         ],
         keywords: &["decor", "decoration", "furniture", "building"],
         reason: "моды добавляют пересекающиеся декоративные блоки и мебель",
+        recommendation: "Проверьте пересечение декоративных блоков и мебели",
     },
     Category {
         id: "world_structures",
         label: "Карты и структуры",
         curated: false,
-        known_ids: &["explorerscompass", "naturescompass", "structurify"],
+        known_ids: &[
+            "explorerscompass",
+            "naturescompass",
+            "structurify",
+            "map_atlases",
+            "antique_atlas",
+            "antiqueatlas",
+            "structurecompass",
+        ],
         keywords: &["structure", "compass", "atlas"],
         reason: "моды дублируют навигацию и поиск структур",
+        recommendation: "Оставьте один мод навигации или поиска структур",
     },
     Category {
         id: "sound",
         label: "Звук и музыка",
         curated: false,
-        known_ids: &["soundphysics", "sound_physics_remastered", "ambientsounds"],
-        keywords: &["sound", "audio", "music"],
+        known_ids: &[
+            "soundphysics",
+            "sound_physics_remastered",
+            "ambientsounds",
+            "extrasounds",
+            "presencefootsteps",
+        ],
+        keywords: &["sound", "audio", "music", "footsteps"],
         reason: "моды одновременно меняют один и тот же звуковой конвейер",
+        recommendation: "Оставьте один звуковой мод или проверьте совместимость",
     },
     Category {
         id: "hud",
         label: "HUD и интерфейс",
         curated: false,
-        known_ids: &["appleskin", "jade", "wthit", "theoneprobe", "torohealth"],
-        keywords: &["hud", "overlay", "tooltip"],
+        known_ids: &[
+            "appleskin",
+            "jade",
+            "wthit",
+            "theoneprobe",
+            "torohealth",
+            "neat",
+            "betterf3",
+            "colorfulhearts",
+        ],
+        keywords: &["hud", "overlay", "tooltip", "tooltips"],
         reason: "моды дублируют информационные панели и подсказки HUD",
+        recommendation: "Оставьте один информационный HUD-мод",
     },
     Category {
         id: "questing",
         label: "Квесты",
         curated: false,
-        known_ids: &["ftbquests", "betterquesting", "heracles", "bountiful"],
-        keywords: &["ftbquests", "betterquesting"],
+        known_ids: &[
+            "ftbquests",
+            "betterquesting",
+            "heracles",
+            "bountiful",
+            "questlog",
+        ],
+        keywords: &["ftbquests", "betterquesting", "questlog"],
         reason: "моды добавляют параллельные квестовые системы",
+        recommendation: "Оставьте одну квестовую систему",
     },
     Category {
         id: "worldgen_overhaul",
@@ -404,11 +524,75 @@ const CATEGORIES: &[Category] = &[
             "biomesoplenty",
             "byg",
             "regions_unexplored",
+            "biomeswevegone",
         ],
         keywords: &["terralith", "tectonic", "biomesoplenty", "byg"],
         reason: "моды сильно меняют генерацию мира и могут пересекаться по биомам/рельефу",
+        recommendation:
+            "Проверьте совместимость генерации мира — биомы и рельеф могут пересекаться",
     },
 ];
+
+const MANUAL_PAIR_RECOMMENDATION: &str =
+    "Проверьте вручную, не версии ли это одного мода или форка";
+const SUGGESTED_RECOMMENDATION: &str = "Проверьте пару — предложено ИИ";
+
+/// Builds the short Russian recommendation for an overlap candidate. An applied
+/// verdict and its source win over the catalog category; jar/index pairs and
+/// unknown categories fall back to manual-check advice.
+pub fn build_recommendation(
+    category: Option<&str>,
+    confidence: OverlapConfidence,
+    verdict: Option<(ReviewVerdict, VerdictSource)>,
+) -> String {
+    if let Some((verdict, source)) = verdict {
+        return match verdict {
+            ReviewVerdict::SameFunction => match source {
+                VerdictSource::Ai => {
+                    "ИИ подтвердил одинаковую функцию — оставьте один из модов".to_string()
+                }
+                VerdictSource::User => {
+                    "Вы подтвердили одинаковую функцию — оставьте один из модов".to_string()
+                }
+            },
+            ReviewVerdict::CompatibleAddition => {
+                "Совместимое дополнение — можно оставить оба".to_string()
+            }
+            ReviewVerdict::Different => match source {
+                VerdictSource::Ai => "Отклонено ИИ как разные функции".to_string(),
+                VerdictSource::User => "Вы отклонили как разные функции".to_string(),
+            },
+        };
+    }
+    match category {
+        None => MANUAL_PAIR_RECOMMENDATION.to_string(),
+        Some(category) if category.starts_with("jar:") || category.starts_with("index:") => {
+            MANUAL_PAIR_RECOMMENDATION.to_string()
+        }
+        Some(category) => {
+            if let Some(entry) = CATEGORIES.iter().find(|entry| entry.id == category) {
+                return entry.recommendation.to_string();
+            }
+            match confidence {
+                OverlapConfidence::High => {
+                    "Вероятный дубль функционала — проверьте вручную".to_string()
+                }
+                OverlapConfidence::Medium => {
+                    "Возможное пересечение функционала — проверьте вручную".to_string()
+                }
+                OverlapConfidence::Low => "Слабое сходство — проверьте вручную".to_string(),
+            }
+        }
+    }
+}
+
+/// Recommendation for proposed pairs that still need user verification.
+pub fn suggested_pair_recommendation(source: VerdictSource) -> String {
+    match source {
+        VerdictSource::Ai => SUGGESTED_RECOMMENDATION.to_string(),
+        VerdictSource::User => "Проверьте пару — предложено пользователем".to_string(),
+    }
+}
 
 /// Library/API mods are infrastructure, not competing features.
 const LIBRARY_IDS: &[&str] = &[
@@ -899,6 +1083,7 @@ fn find_index_similarities(
                 shared_item_tokens: shared(1),
                 shared_recipe_tokens: shared(2),
                 reason: format!("{prefix}: {}", reasons.join("; ")),
+                recommendation: build_recommendation(None, confidence, None),
                 ai: None,
             });
         }
@@ -1059,6 +1244,7 @@ fn find_functional_overlaps(mods: &[ModNode]) -> Vec<FunctionalOverlap> {
                 })
                 .collect(),
             reason: category.reason.to_string(),
+            recommendation: build_recommendation(Some(category.id), confidence, None),
             ai: None,
         });
     }
@@ -1164,19 +1350,27 @@ fn find_jar_overlaps(mods: &[ModNode]) -> Vec<FunctionalOverlap> {
             } else {
                 (right, left)
             };
+            let first_version = first.version.trim();
+            let second_version = second.version.trim();
+            if !first_version.is_empty() && !second_version.is_empty() {
+                parts.push(format!("версии {first_version} и {second_version}"));
+            }
             let prefix = if confidence == OverlapConfidence::Low {
                 "слабое совпадение по содержимому jar"
             } else {
                 "совпадение по содержимому jar"
             };
+            let category = format!("jar:{}:{}", first.mod_id, second.mod_id);
+            let recommendation = build_recommendation(Some(&category), confidence, None);
             overlaps.push((
                 strength,
                 FunctionalOverlap {
-                    category: format!("jar:{}:{}", first.mod_id, second.mod_id),
+                    category,
                     label: format!("Похожие jar: {} и {}", left.name, right.name),
                     confidence,
                     mods: vec![mod_ref(first), mod_ref(second)],
                     reason: format!("{prefix} ({})", parts.join("; ")),
+                    recommendation,
                     ai: None,
                 },
             ));
@@ -1326,6 +1520,7 @@ mod tests {
             .find(|overlap| overlap.category == "minimap")
             .expect("minimap overlap");
         assert_eq!(minimap.confidence, OverlapConfidence::High);
+        assert_eq!(minimap.recommendation, "Оставьте одну мини-карту");
     }
 
     #[test]
@@ -1352,9 +1547,11 @@ mod tests {
     #[test]
     fn jar_overlaps_require_shared_packages_or_resources() {
         let mut alpha = node("alpha", "Alpha", None);
+        alpha.version = "1.2.3".to_string();
         alpha.fingerprint.packages = vec!["com/example".into(), "com/example/api".into()];
         alpha.fingerprint.recipe_names = vec!["copper_plate".into()];
         let mut beta = node("beta", "Beta", None);
+        beta.version = "4.5.6".to_string();
         beta.fingerprint.packages = vec!["com/example".into(), "com/example/api".into()];
         beta.fingerprint.recipe_names = vec!["copper_plate".into(), "copper_ingot".into()];
         let mut gamma = node("gamma", "Gamma", None);
@@ -1369,6 +1566,198 @@ mod tests {
         assert_eq!(jar[0].category, "jar:alpha:beta");
         assert_eq!(jar[0].confidence, OverlapConfidence::Medium);
         assert!(jar[0].reason.contains("com/example"));
+        assert!(
+            jar[0].reason.contains("версии 1.2.3 и 4.5.6"),
+            "{}",
+            jar[0].reason
+        );
+        assert_eq!(
+            jar[0].recommendation,
+            "Проверьте вручную, не версии ли это одного мода или форка"
+        );
+    }
+
+    #[test]
+    fn recommendations_follow_verdict_category_and_fallback() {
+        assert_eq!(
+            build_recommendation(Some("minimap"), OverlapConfidence::High, None),
+            "Оставьте одну мини-карту"
+        );
+        assert_eq!(
+            build_recommendation(Some("renderer"), OverlapConfidence::High, None),
+            "Используйте только один рендер-мод"
+        );
+        assert_eq!(
+            build_recommendation(Some("energy"), OverlapConfidence::Medium, None),
+            "Проверьте, не дублируют ли моды энергосистемы и генераторы"
+        );
+        assert_eq!(
+            build_recommendation(Some("jar:alpha:beta"), OverlapConfidence::Medium, None),
+            "Проверьте вручную, не версии ли это одного мода или форка"
+        );
+        assert_eq!(
+            build_recommendation(None, OverlapConfidence::Low, None),
+            "Проверьте вручную, не версии ли это одного мода или форка"
+        );
+        assert_eq!(
+            build_recommendation(
+                Some("minimap"),
+                OverlapConfidence::High,
+                Some((ReviewVerdict::SameFunction, VerdictSource::Ai))
+            ),
+            "ИИ подтвердил одинаковую функцию — оставьте один из модов"
+        );
+        assert_eq!(
+            build_recommendation(
+                Some("minimap"),
+                OverlapConfidence::High,
+                Some((ReviewVerdict::SameFunction, VerdictSource::User))
+            ),
+            "Вы подтвердили одинаковую функцию — оставьте один из модов"
+        );
+        assert_eq!(
+            build_recommendation(
+                Some("minimap"),
+                OverlapConfidence::High,
+                Some((ReviewVerdict::CompatibleAddition, VerdictSource::Ai))
+            ),
+            "Совместимое дополнение — можно оставить оба"
+        );
+        assert_eq!(
+            build_recommendation(
+                Some("minimap"),
+                OverlapConfidence::High,
+                Some((ReviewVerdict::CompatibleAddition, VerdictSource::User))
+            ),
+            "Совместимое дополнение — можно оставить оба"
+        );
+        assert_eq!(
+            build_recommendation(
+                Some("minimap"),
+                OverlapConfidence::High,
+                Some((ReviewVerdict::Different, VerdictSource::Ai))
+            ),
+            "Отклонено ИИ как разные функции"
+        );
+        assert_eq!(
+            build_recommendation(
+                Some("minimap"),
+                OverlapConfidence::High,
+                Some((ReviewVerdict::Different, VerdictSource::User))
+            ),
+            "Вы отклонили как разные функции"
+        );
+        assert_eq!(
+            suggested_pair_recommendation(VerdictSource::Ai),
+            "Проверьте пару — предложено ИИ"
+        );
+        assert_eq!(
+            suggested_pair_recommendation(VerdictSource::User),
+            "Проверьте пару — предложено пользователем"
+        );
+    }
+
+    #[test]
+    fn legacy_plasmo_voice_mod_id_matches_voice_chat() {
+        let mods = vec![
+            node("simplevoicechat", "Simple Voice Chat", None),
+            node("plasmovoice", "Plasmo Voice", None),
+            node("plasmo_voice", "Plasmo Voice (legacy)", None),
+        ];
+        let overlaps = find_functional_overlaps(&mods);
+        let voice = overlaps
+            .iter()
+            .find(|overlap| overlap.category == "voice_chat")
+            .expect("voice chat overlap");
+        assert_eq!(voice.confidence, OverlapConfidence::Medium);
+        let ids: Vec<&str> = voice
+            .mods
+            .iter()
+            .map(|mod_ref| mod_ref.mod_id.as_str())
+            .collect();
+        assert!(ids.contains(&"plasmo_voice"), "{ids:?}");
+        assert!(ids.contains(&"plasmovoice"), "{ids:?}");
+    }
+
+    #[test]
+    fn expanded_catalog_matches_popular_mods_and_guards_false_positives() {
+        let mods = vec![
+            node("sodium", "Sodium", None),
+            node("vulkanmod", "VulkanMod", None),
+            node("iris", "Iris Shaders", None),
+        ];
+        let overlaps = find_functional_overlaps(&mods);
+        let renderer = overlaps
+            .iter()
+            .find(|overlap| overlap.category == "renderer")
+            .expect("renderer overlap");
+        assert_eq!(renderer.confidence, OverlapConfidence::High);
+        assert!(overlaps.iter().all(|overlap| overlap.category != "shaders"));
+
+        let mods = vec![
+            node("jei", "Just Enough Items", None),
+            node("roughlyenoughitems", "Roughly Enough Items", None),
+        ];
+        let overlaps = find_functional_overlaps(&mods);
+        let viewer = overlaps
+            .iter()
+            .find(|overlap| overlap.category == "recipe_viewer")
+            .expect("recipe viewer overlap");
+        assert_eq!(viewer.confidence, OverlapConfidence::High);
+
+        let mods = vec![
+            node("powah", "Powah", None),
+            node("oritech", "Oritech", None),
+            node("mekanism", "Mekanism", None),
+        ];
+        let overlaps = find_functional_overlaps(&mods);
+        let energy = overlaps
+            .iter()
+            .find(|overlap| overlap.category == "energy")
+            .expect("energy overlap");
+        assert_eq!(energy.confidence, OverlapConfidence::Medium);
+        assert_eq!(energy.mods.len(), 3);
+
+        let mods = vec![
+            node("mousetweaks", "Mouse Tweaks", None),
+            node("inventoryessentials", "Inventory Essentials", None),
+        ];
+        let overlaps = find_functional_overlaps(&mods);
+        let sorting = overlaps
+            .iter()
+            .find(|overlap| overlap.category == "sorting")
+            .expect("sorting overlap");
+        assert_eq!(sorting.confidence, OverlapConfidence::Medium);
+
+        // Removed keyword `generator` must not match random technical mods.
+        let mods = vec![
+            node("powah", "Powah", None),
+            node("generator_thing", "Generator Thing", None),
+        ];
+        let overlaps = find_functional_overlaps(&mods);
+        assert!(overlaps.iter().all(|overlap| overlap.category != "energy"));
+
+        // Curated category keyword heuristic stays medium, not high.
+        let mods = vec![
+            node("xaerominimap", "Xaero's Minimap", None),
+            node("cool_minimap", "Cool Minimap", None),
+        ];
+        let overlaps = find_functional_overlaps(&mods);
+        let minimap = overlaps
+            .iter()
+            .find(|overlap| overlap.category == "minimap")
+            .expect("minimap overlap");
+        assert_eq!(minimap.confidence, OverlapConfidence::Medium);
+
+        // Adjacent but unrelated mods must not produce a false high overlap.
+        let mods = vec![
+            node("mousetweaks", "Mouse Tweaks", None),
+            node("cookingforblockheads", "Cooking for Blockheads", None),
+        ];
+        let overlaps = find_functional_overlaps(&mods);
+        assert!(overlaps
+            .iter()
+            .all(|overlap| overlap.confidence != OverlapConfidence::High));
     }
 
     #[test]
@@ -1411,6 +1800,10 @@ mod tests {
         assert_eq!(similarities[0].shared_tags, vec!["c:gears"]);
         assert!(!similarities[0].shared_item_tokens.is_empty());
         assert!(similarities[0].reason.contains("слабое пересечение"));
+        assert_eq!(
+            similarities[0].recommendation,
+            "Проверьте вручную, не версии ли это одного мода или форка"
+        );
     }
 
     #[test]

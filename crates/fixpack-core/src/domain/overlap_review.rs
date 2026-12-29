@@ -8,7 +8,10 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use super::analysis::ModNode;
-use super::items::{IndexSimilarity, ItemIndexView, ModRef, OverlapConfidence};
+use super::items::{
+    build_recommendation, suggested_pair_recommendation, FunctionalOverlap, IndexSimilarity,
+    ItemIndexView, ModRef, OverlapConfidence,
+};
 
 /// Verdict produced by an external AI agent for an overlap candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +89,7 @@ pub struct SuggestedOverlap {
     pub verdict: ReviewVerdict,
     pub confidence: OverlapConfidence,
     pub reason: String,
+    pub recommendation: String,
     pub category: Option<String>,
 }
 
@@ -194,6 +198,7 @@ pub fn apply_review(
             verdict: pair.verdict,
             confidence: pair.confidence.unwrap_or(OverlapConfidence::Medium),
             reason: pair.reason.trim().to_string(),
+            recommendation: suggested_pair_recommendation(VerdictSource::Ai),
             category: pair
                 .category
                 .as_deref()
@@ -228,6 +233,7 @@ pub fn reapply_review(
             Some(verdict) if verdict.source == VerdictSource::Ai
         ) {
             overlap.ai = None;
+            refresh_overlap_recommendation(overlap);
         }
     }
     for similarity in &mut view.index_similarities {
@@ -236,6 +242,7 @@ pub fn reapply_review(
             Some(verdict) if verdict.source == VerdictSource::Ai
         ) {
             similarity.ai = None;
+            refresh_similarity_recommendation(similarity);
         }
     }
     view.review_warnings.retain(|warning| {
@@ -282,6 +289,7 @@ fn attach_entries(
                 .find(|overlap| overlap.category == category)
             {
                 attach_verdict(&mut overlap.ai, entry, source);
+                refresh_overlap_recommendation(overlap);
                 matched = true;
             }
         } else if let Some(pair) = canonical_id.strip_prefix("index:") {
@@ -292,6 +300,7 @@ fn attach_entries(
                     .find(|similarity| similarity_matches(similarity, first, second))
                 {
                     attach_verdict(&mut similarity.ai, entry, source);
+                    refresh_similarity_recommendation(similarity);
                     matched = true;
                 }
             }
@@ -301,6 +310,28 @@ fn attach_entries(
         }
     }
     unknown_candidates
+}
+
+fn refresh_overlap_recommendation(overlap: &mut FunctionalOverlap) {
+    overlap.recommendation = build_recommendation(
+        Some(&overlap.category),
+        overlap.confidence,
+        overlap
+            .ai
+            .as_ref()
+            .map(|verdict| (verdict.verdict, verdict.source)),
+    );
+}
+
+fn refresh_similarity_recommendation(similarity: &mut IndexSimilarity) {
+    similarity.recommendation = build_recommendation(
+        None,
+        similarity.confidence,
+        similarity
+            .ai
+            .as_ref()
+            .map(|verdict| (verdict.verdict, verdict.source)),
+    );
 }
 
 /// AI verdicts must not hide an already attached user decision; user

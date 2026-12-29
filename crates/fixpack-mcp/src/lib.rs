@@ -635,6 +635,7 @@ impl McpServer {
                 "confidence": pair.confidence,
                 "mods": mods,
                 "reason": pair.reason,
+                "recommendation": pair.recommendation,
                 "category": pair.category
             }));
         }
@@ -656,6 +657,7 @@ impl McpServer {
                 "confidence": overlap.confidence,
                 "mods": mods,
                 "reason": overlap.reason,
+                "recommendation": overlap.recommendation,
                 "verdict": verdict,
                 "rejectedByAi": rejected_by_ai(overlap.ai.as_ref()),
                 "overriddenByUser": is_user_verdict(overlap.ai.as_ref())
@@ -694,6 +696,7 @@ impl McpServer {
                 "sharedItemTokens": similarity.shared_item_tokens,
                 "sharedRecipeTokens": similarity.shared_recipe_tokens,
                 "reason": similarity.reason,
+                "recommendation": similarity.recommendation,
                 "verdict": verdict,
                 "rejectedByAi": rejected_by_ai(similarity.ai.as_ref()),
                 "overriddenByUser": is_user_verdict(similarity.ai.as_ref())
@@ -2264,6 +2267,7 @@ mod tests {
                 confidence: OverlapConfidence::Medium,
                 mods: vec![first.clone(), second.clone()],
                 reason: "Длинная причина повтора функционала модов. ".repeat(3),
+                recommendation: "Проверьте пересечение функционала вручную".to_string(),
                 ai: None,
             });
             analysis.items.index_similarities.push(IndexSimilarity {
@@ -2277,6 +2281,7 @@ mod tests {
                 shared_item_tokens: vec!["copper".to_string()],
                 shared_recipe_tokens: Vec::new(),
                 reason: "Длинная причина пересечения по данным индекса. ".repeat(3),
+                recommendation: "Проверьте пару вручную".to_string(),
                 ai: None,
             });
         }
@@ -2414,6 +2419,7 @@ mod tests {
                     },
                 ],
                 reason: "тест".to_string(),
+                recommendation: "Проверьте вручную".to_string(),
                 ai: None,
             });
             analysis.items.index_similarities.push(IndexSimilarity {
@@ -2435,6 +2441,7 @@ mod tests {
                 shared_item_tokens: Vec::new(),
                 shared_recipe_tokens: Vec::new(),
                 reason: "тест".to_string(),
+                recommendation: "Проверьте вручную".to_string(),
                 ai: None,
             });
             Ok(analysis)
