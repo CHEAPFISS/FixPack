@@ -1,6 +1,6 @@
 # FixPack
 
-FixPack — приложение для анализа сборок Minecraft (NeoForge, Fabric): строит граф модов и
+FixPack — приложение для анализа сборок Minecraft (NeoForge, Forge, Fabric): строит граф модов и
 зависимостей, находит несовместимости и пропущенные зависимости, читает индекс предметов и
 рецептов из export-мода, ищет дубли и повторы функционала и готовит отчёт. Работает локально,
 без запуска игры, сетевых вызовов и API-ключей.
@@ -15,8 +15,9 @@ FixPack — приложение для анализа сборок Minecraft (N
   `mods/` или папка с jar-файлами. Архивы `.mrpack` и CurseForge zip распознаются и
   отклоняются с понятным сообщением «следующий этап».
 - **Метаданные модов.** `fabric.mod.json` (`depends`, `recommends`, `suggests`, `breaks`,
-  `conflicts`, `provides`) и NeoForge `mods.toml` (`[[mods]]`, `[[dependencies.<id>]]`,
-  подстановка `${file.jarVersion}` из `MANIFEST.MF`). Поддерживается Fabric Jar-in-Jar и
+  `conflicts`, `provides`) и `mods.toml` (`[[mods]]`, `[[dependencies.<id>]]`,
+  подстановка `${file.jarVersion}` из `MANIFEST.MF`; `mods.toml` классифицируется по
+  загрузчику сборки). Поддерживается Fabric Jar-in-Jar и
   NeoForge JarJar до 5 уровней вложенности.
 - **Статический анализ.** Пропущенные зависимости, несовпадение версий (Maven-диапазоны
   NeoForge и Fabric-предикаты), заявленные несовместимости, дубли `modId`, несовпадение
@@ -193,7 +194,8 @@ cd tools/fixpack-export
   ИИ-ассистента — это следующие этапы (`docs/PLAN.md`).
 - Кэш по SHA-1 есть для разобранного `fixpack-index.json` (`<app-cache>/fixpack/index/`,
   лимит 128 МиБ) и метаданных jar вместе с вложенными модами (`<app-cache>/fixpack/jars/`,
-  ключ — SHA-1 файла + предпочитаемый загрузчик, `cacheVersion: 2`). Ошибки кэша и битые
+  ключ — SHA-1 файла + предпочитаемый загрузчик + эра NeoForge (`neoforge`/`neoforge-47`),
+  `cacheVersion: 4`). Ошибки кэша и битые
   файлы кэша игнорируются, нечитаемые/неопознанные jar не кэшируются; кэша самих скачанных
   jar по sha1 нет.
 - Export-мод NeoForge 1.20.1/1.21.1 собирается через Gradle wrapper (и CI-джобу `export-mod`),
@@ -201,7 +203,14 @@ cd tools/fixpack-export
   серверном потоке, сериализация и атомарная запись идут в фоновом worker-потоке.
   Динамические рецепты, предметы, созданные в рантайме, и NBT-варианты в индекс не попадают.
 - Версия Minecraft/загрузчика берётся только из `mmc-pack.json`; для обычной папки с модами
-  загрузчик считается неизвестным. Forge (`net.minecraftforge`) пока не маппится в NeoForge,
+  загрузчик считается неизвестным. Forge-инстансы (`net.minecraftforge`) распознаются:
+  `META-INF/mods.toml` классифицируется по загрузчику сборки (`neoforge.mods.toml` — всегда
+  NeoForge; в Forge — Forge; в NeoForge 47.x/1.20.1 зависимость `forge` считается
+  NeoForge-совместимой, а в NeoForge 20.2+/21.x мод только с зависимостью `forge` — это
+  Forge-мод и даёт `loaderMismatch`; в Fabric-сборке голый `mods.toml` даёт NeoForge; при
+  неизвестном загрузчике Forge определяет только зависимость `modId = "forge"`),
+  `loaderMismatch` работает между Forge/NeoForge/Fabric, builtin `forge` в NeoForge-сборке
+  алиас на версию `neoforge` только для 47.x (1.20.1), в 20.2+/21.x не проверяется.
   Quilt и мультизагрузочные jar не поддерживаются.
 - Зависимости вложенных Jar-in-Jar/JarJar модов не проверяются; вложенность глубже 5 уровней
   и jar больше 128 МБ пропускаются; поле `side` зависимостей не учитывается.

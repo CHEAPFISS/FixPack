@@ -7,7 +7,7 @@ Minecraft: граф модов и зависимостей, поиск конф�
 редактор цепочек квестов.
 
 Текущий этап — **MVP 1: импорт сборки + граф модов**. Реализован локальный анализ:
-инстансы Prism/MultiMC и папки с модами (NeoForge, Fabric), граф зависимостей,
+инстансы Prism/MultiMC и папки с модами (NeoForge, Forge, Fabric), граф зависимостей,
 статический отчёт проблем, индекс предметов/рецептов, эвристики повторов функционала,
 MCP-сервер для вердиктов ИИ, ручные решения пользователя, экспорт отчёта.
 
@@ -131,8 +131,9 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
   папка с jar-файлами. `.mrpack` и CurseForge zip распознаются, но пока возвращают
   понятную ошибку «следующий этап».
 - Парсеры `fabric.mod.json` (`depends`, `recommends`, `suggests`, `breaks`, `conflicts`,
-  `provides`) и NeoForge `mods.toml` (`[[mods]]`, `[[dependencies.<id>]]`, подстановка
-  `${file.jarVersion}` из `MANIFEST.MF`).
+  `provides`) и `mods.toml` (`[[mods]]`, `[[dependencies.<id>]]`, подстановка
+  `${file.jarVersion}` из `MANIFEST.MF`; `META-INF/neoforge.mods.toml` — NeoForge,
+  `META-INF/mods.toml` классифицируется по загрузчику сборки).
 - Jar-in-Jar: Fabric `jars[].file` / `META-INF/jars/*.jar`, NeoForge
   `META-INF/jarjar/metadata.json` (`jars[].path`) с рекурсией до 5 уровней. Вложенные моды
   закрывают зависимости (по id и `provides`), но не показываются узлами графа: ребро идёт
@@ -197,7 +198,7 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
 - Кэш по SHA-1 есть для разобранного `fixpack-index.json` (`cacheVersion: 2` +
   `schemaVersion`, ошибки кэша игнорируются, лимит файла 128 МиБ, `<app-cache>/fixpack/index/`)
   и для метаданных jar с вложенными модами (`<app-cache>/fixpack/jars/<sha1>-<loader>.json`,
-  `cacheVersion: 2` (v1 без lang-ключей пересчитывается), ключ включает предпочитаемый загрузчик; нечитаемые/неопознанные jar
+  `cacheVersion: 4` (v1 без lang-ключей, v2 без `environment`/старой классификации `mods.toml` и v3 без эры NeoForge пересчитываются), ключ включает предпочитаемый загрузчик и эру NeoForge (`neoforge`/`neoforge-47`); нечитаемые/неопознанные jar
   не кэшируются, ошибки кэша игнорируются). Кэша самих скачанных jar по sha1 нет.
 - Export-мод собирается через Gradle wrapper (`./gradlew build` из `tools/fixpack-export/`)
   и CI-джобу `export-mod` (JDK 17/21, артефакты jar); первая сборка требует сети.
@@ -205,7 +206,14 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
   `docs/INDEX_FORMAT.md`.
 - Версия загрузчика/игры берётся только из `mmc-pack.json`; для обычной папки с модами
   загрузчик считается неизвестным, проверки лоадера/MC не выполняются.
-- Forge (`net.minecraftforge`) в `mmc-pack.json` пока не маппится в NeoForge.
+- Forge-инстансы (`net.minecraftforge` в `mmc-pack.json`) распознаются: `META-INF/mods.toml`
+  классифицируется по загрузчику сборки (`neoforge.mods.toml` — всегда NeoForge; в Forge —
+  Forge; в NeoForge с версией 47.x/1.20.1 зависимость `forge` считается NeoForge-совместимой,
+  а в NeoForge 20.2+/21.x мод только с зависимостью `forge` — это Forge-мод и даёт
+  `loaderMismatch`; в Fabric-сборке голый `mods.toml` даёт NeoForge; при неизвестном
+  загрузчике Forge определяет только зависимость `modId = "forge"`), `loaderMismatch`
+  работает между Forge/NeoForge/Fabric; builtin `forge` в NeoForge-сборке алиас на версию
+  `neoforge` только для 47.x (1.20.1), в 20.2+/21.x не проверяется.
 - `conflicts` в Fabric трактуется как несовместимость по диапазону версий.
 - Собственные зависимости вложенных (Jar-in-Jar / JarJar) модов не проверяются;
   вложенность глубже 5 уровней и jar-ы больше 128 МБ пропускаются.
