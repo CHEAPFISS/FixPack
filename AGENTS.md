@@ -29,6 +29,7 @@ crates/fixpack-core/       # всё, что не зависит от Tauri
     version.rs             # VersionRange: Maven-диапазоны (NeoForge) и Fabric-предикаты
     metadata.rs            # LoaderKind, DependencyKind, Dependency, JarFingerprint, ModDescriptor
     pack.rs                # PackInfo, PackMod, LoadedPack, PackFormat
+    quest.rs               # домен квестов FTB Quests: книга/главы/квесты/задачи/награды, RawTag, hex-id
     issue.rs               # Issue, IssueKind, Severity
     analysis.rs            # analyze/analyze_with_items -> PackAnalysis
     items.rs               # дубли, правила CATEGORIES, jar-сигнатуры, Jaccard, IndexSimilarity
@@ -38,6 +39,7 @@ crates/fixpack-core/       # всё, что не зависит от Tauri
     jar.rs                 # чтение jar (zip), загрузчик, Jar-in-Jar, JarFingerprint, кэш метаданных
     fabric.rs              # парсер fabric.mod.json
     neoforge.rs            # парсер META-INF/(neoforge.)mods.toml
+    snbt.rs                # SNBT-парсер/писатель FTB (порядок, комментарии, round-trip)
     index.rs               # поиск/чтение fixpack-index.json, кэш по sha1
     review.rs              # чтение/запись fixpack-overlaps-review/manual.json
     fingerprint.rs         # дешёвый отпечаток входов анализа (mtime/size)

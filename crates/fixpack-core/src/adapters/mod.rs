@@ -9,3 +9,4 @@ pub mod neoforge;
 pub mod pack;
 pub mod review;
 pub mod sha1;
+mod snbt;

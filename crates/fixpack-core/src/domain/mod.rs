@@ -7,4 +7,5 @@ pub mod items;
 pub mod metadata;
 pub mod overlap_review;
 pub mod pack;
+pub mod quest;
 pub mod version;
