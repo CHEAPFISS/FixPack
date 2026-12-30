@@ -4,7 +4,18 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
-import type { McpServerStatus, PackAnalysis, ReviewVerdict } from "./types";
+import type {
+  LoadedQuestBook,
+  McpServerStatus,
+  PackAnalysis,
+  QuestBackupInfo,
+  QuestBook,
+  QuestIssue,
+  FileSnapshot,
+  QuestSavePreview,
+  QuestSaveResult,
+  ReviewVerdict,
+} from "./types";
 
 /** Returns the selected directory or `null` when the dialog is cancelled. */
 export async function pickPackDirectory(): Promise<string | null> {
@@ -96,4 +107,59 @@ export function startMcpServer(
 /** Stops the spawned `fixpack-mcp` process; safe when nothing is running. */
 export function stopMcpServer(): Promise<McpServerStatus> {
   return invoke<McpServerStatus>("stop_mcp_server");
+}
+
+/** Loads the FTB Quests book from an instance or quest-book directory. */
+export function loadQuestBook(path: string): Promise<LoadedQuestBook> {
+  return invoke<LoadedQuestBook>("load_quest_book", { path });
+}
+
+/** Previews which quest book files would change on save (no writes). */
+export function previewQuestBookSave(
+  path: string,
+  book: QuestBook,
+  snapshots: FileSnapshot[],
+): Promise<QuestSavePreview> {
+  return invoke<QuestSavePreview>("preview_quest_book_save", {
+    path,
+    book,
+    snapshots,
+  });
+}
+
+/** Saves the quest book (with backup) and returns the re-read result. */
+export function saveQuestBook(
+  path: string,
+  book: QuestBook,
+  snapshots: FileSnapshot[],
+): Promise<QuestSaveResult> {
+  return invoke<QuestSaveResult>("save_quest_book", {
+    path,
+    book,
+    snapshots,
+  });
+}
+
+/** Lists available quest book backups for the instance. */
+export function listQuestBackups(path: string): Promise<QuestBackupInfo[]> {
+  return invoke<QuestBackupInfo[]>("list_quest_backups", { path });
+}
+
+/** Restores a quest book backup by id. */
+export function restoreQuestBackup(
+  path: string,
+  backupId: string,
+): Promise<LoadedQuestBook> {
+  return invoke<LoadedQuestBook>("restore_quest_backup", { path, backupId });
+}
+
+/** Validates a quest book with an optional user-selected item index. */
+export function validateQuestBook(
+  book: QuestBook,
+  indexPath?: string | null,
+): Promise<QuestIssue[]> {
+  return invoke<QuestIssue[]>("validate_quest_book", {
+    book,
+    indexPath: indexPath ?? null,
+  });
 }

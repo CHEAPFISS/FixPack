@@ -8,6 +8,7 @@ use thiserror::Error;
 
 use crate::adapters::index::{self, IndexLoadError};
 use crate::adapters::pack::{self, PackLoadError};
+use crate::adapters::quest_book as quest_book_adapter;
 use crate::adapters::review::{self, ReviewError};
 use crate::domain::analysis::{self, ModNode, PackAnalysis};
 use crate::domain::items::{
@@ -19,6 +20,13 @@ use crate::domain::overlap_review::{
     rule_candidate_id, OverlapReview, ReviewEntry, ReviewVerdict, SuggestedPair,
 };
 use crate::domain::pack::PackInfo;
+use crate::domain::quest::validate::{validate_book, QuestIssue, QuestIssueKind, QuestSeverity};
+use crate::domain::quest::QuestBook;
+
+pub use crate::adapters::quest_book::{
+    FileSnapshot, LangLayout, LoadedQuestBook, QuestBackupInfo, QuestBookMetadata,
+    QuestSavePreview, QuestSaveResult, UnsupportedBookReason,
+};
 
 /// Errors of the import scenario as a whole; index errors are not part of it
 /// (they are reported inside [`PackAnalysis::items`]).
@@ -34,6 +42,14 @@ pub enum ImportError {
     Review(String),
     #[error("Ошибка ручного решения: {0}")]
     Manual(String),
+    #[error("Книга квестов не найдена: {0}")]
+    QuestBookNotFound(String),
+    #[error("Книга квестов не поддерживается: {0}")]
+    QuestBookUnsupported(String),
+    #[error("Конфликт изменений книги квестов: {0}")]
+    QuestBookConflict(String),
+    #[error("Ошибка книги квестов: {0}")]
+    QuestBook(String),
 }
 
 /// Optional inputs for the analyze scenario.
@@ -509,5 +525,95 @@ fn map_load_error(error: PackLoadError) -> ImportError {
         PackLoadError::NotFound(message) => ImportError::NotFound(message),
         PackLoadError::Unsupported(message) => ImportError::UnsupportedFormat(message),
         PackLoadError::Io(message) => ImportError::Io(message),
+    }
+}
+
+/// Импорт книги квестов FTB Quests из инстанса/папки книги.
+pub fn load_quest_book(path: &Path) -> Result<LoadedQuestBook, ImportError> {
+    quest_book_adapter::load_quest_book(path).map_err(map_quest_book_error)
+}
+
+/// Предпросмотр сохранения книги (изменяемые/добавляемые файлы, конфликты).
+pub fn preview_quest_book_save(
+    path: &Path,
+    book: &QuestBook,
+    snapshots: &[FileSnapshot],
+) -> Result<QuestSavePreview, ImportError> {
+    quest_book_adapter::preview_quest_book_save(path, book, snapshots).map_err(map_quest_book_error)
+}
+
+/// Сохранение книги квестов: проверка конфликтов, бэкап, запись изменённых
+/// файлов и повторное чтение.
+pub fn save_quest_book(
+    path: &Path,
+    book: &QuestBook,
+    snapshots: &[FileSnapshot],
+) -> Result<QuestSaveResult, ImportError> {
+    quest_book_adapter::save_quest_book(path, book, snapshots).map_err(map_quest_book_error)
+}
+
+/// Список бэкапов книги квестов.
+pub fn list_quest_backups(path: &Path) -> Result<Vec<QuestBackupInfo>, ImportError> {
+    quest_book_adapter::list_quest_backups(path).map_err(map_quest_book_error)
+}
+
+/// Восстановление книги квестов из бэкапа (полная копия) и повторное чтение.
+pub fn restore_quest_backup(path: &Path, id: &str) -> Result<LoadedQuestBook, ImportError> {
+    quest_book_adapter::restore_backup(path, id).map_err(map_quest_book_error)
+}
+
+/// Валидация книги квестов (PLAN §5.4). Если передан путь к индексу предметов,
+/// он читается через адаптер; ошибка чтения индекса не прерывает валидацию —
+/// возвращается предупреждение `IndexError`, а проверки по предметам
+/// пропускаются (как `ItemIndexView.error` в основном анализе).
+pub fn validate_quest_book(book: &QuestBook, index_path: Option<&Path>) -> Vec<QuestIssue> {
+    let mut issues = Vec::new();
+    let mut index_view: Option<ItemIndexView> = None;
+    if let Some(path) = index_path {
+        match index::load_index_with_cache(path, None) {
+            Ok(index) => {
+                index_view = Some(crate::domain::items::analyze_items(
+                    ItemIndexInput {
+                        index: Some(&index),
+                        source_path: Some(path.display().to_string()),
+                        error_kind: None,
+                        error: None,
+                        version_warning: None,
+                    },
+                    &[],
+                ));
+            }
+            Err(caught) => {
+                issues.push(QuestIssue {
+                    severity: QuestSeverity::Warning,
+                    kind: QuestIssueKind::IndexError,
+                    message: format!(
+                        "Индекс {} не прочитан: {caught}. Проверки ID предметов пропущены.",
+                        path.display()
+                    ),
+                    quest_id: None,
+                    chapter_id: None,
+                    chapter_filename: None,
+                });
+            }
+        }
+    }
+    issues.extend(validate_book(book, index_view.as_ref()));
+    issues
+}
+
+fn map_quest_book_error(error: quest_book_adapter::QuestBookError) -> ImportError {
+    match &error {
+        quest_book_adapter::QuestBookError::NotFound { .. } => {
+            ImportError::QuestBookNotFound(error.to_string())
+        }
+        quest_book_adapter::QuestBookError::UnsupportedBookLayout { .. }
+        | quest_book_adapter::QuestBookError::UnsupportedBookVersion { .. } => {
+            ImportError::QuestBookUnsupported(error.to_string())
+        }
+        quest_book_adapter::QuestBookError::Conflict { .. } => {
+            ImportError::QuestBookConflict(error.to_string())
+        }
+        _ => ImportError::QuestBook(error.to_string()),
     }
 }

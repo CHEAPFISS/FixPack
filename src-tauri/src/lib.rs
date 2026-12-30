@@ -6,7 +6,11 @@ mod mcp;
 use std::path::{Path, PathBuf};
 
 use fixpack_core::domain::overlap_review::ReviewVerdict;
-use fixpack_core::{LoadOptions, PackAnalysis};
+use fixpack_core::domain::quest::QuestBook;
+use fixpack_core::{
+    FileSnapshot, LoadOptions, LoadedQuestBook, PackAnalysis, QuestBackupInfo, QuestIssue,
+    QuestSavePreview, QuestSaveResult,
+};
 use tauri::Manager;
 
 /// App-cache root for parsed-index and jar-metadata cache files.
@@ -63,6 +67,92 @@ fn save_overlap_decision(
     .map_err(|error| error.to_string())
 }
 
+/// Canonicalizes the selected pack path and ensures the resolved quest book
+/// folder stays inside it (symlinks/relative segments cannot escape the instance).
+fn canonical_quest_path(path: &str) -> Result<PathBuf, String> {
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|error| format!("Путь не найден или недоступен ({path}): {error}"))?;
+    let candidates = [
+        canonical
+            .join("minecraft")
+            .join("config")
+            .join("ftbquests")
+            .join("quests"),
+        canonical.join("config").join("ftbquests").join("quests"),
+        canonical.clone(),
+    ];
+    for candidate in candidates {
+        if candidate.exists() {
+            let resolved = std::fs::canonicalize(&candidate)
+                .map_err(|error| format!("Не удалось проверить путь книги квестов: {error}"))?;
+            if !resolved.starts_with(&canonical) {
+                return Err(format!(
+                    "Путь книги квестов выходит за пределы инстанса: {}",
+                    resolved.display()
+                ));
+            }
+            break;
+        }
+    }
+    Ok(canonical)
+}
+
+/// Loads an FTB Quests book from the selected instance/pack directory.
+#[tauri::command]
+fn load_quest_book(path: String) -> Result<LoadedQuestBook, String> {
+    let canonical = canonical_quest_path(&path)?;
+    fixpack_core::load_quest_book(&canonical).map_err(|error| error.to_string())
+}
+
+/// Previews which quest book files would change (no writes).
+#[tauri::command]
+fn preview_quest_book_save(
+    path: String,
+    book: QuestBook,
+    snapshots: Vec<FileSnapshot>,
+) -> Result<QuestSavePreview, String> {
+    let canonical = canonical_quest_path(&path)?;
+    fixpack_core::preview_quest_book_save(&canonical, &book, &snapshots)
+        .map_err(|error| error.to_string())
+}
+
+/// Saves the quest book, creates a backup and returns the re-read book.
+#[tauri::command]
+fn save_quest_book(
+    path: String,
+    book: QuestBook,
+    snapshots: Vec<FileSnapshot>,
+) -> Result<QuestSaveResult, String> {
+    let canonical = canonical_quest_path(&path)?;
+    fixpack_core::save_quest_book(&canonical, &book, &snapshots).map_err(|error| error.to_string())
+}
+
+/// Lists quest book backups for the instance.
+#[tauri::command]
+fn list_quest_backups(path: String) -> Result<Vec<QuestBackupInfo>, String> {
+    let canonical = canonical_quest_path(&path)?;
+    fixpack_core::list_quest_backups(&canonical).map_err(|error| error.to_string())
+}
+
+/// Restores a full quest book backup by id (confirmation is handled by UI).
+#[tauri::command]
+fn restore_quest_backup(path: String, backup_id: String) -> Result<LoadedQuestBook, String> {
+    let canonical = canonical_quest_path(&path)?;
+    fixpack_core::restore_quest_backup(&canonical, &backup_id).map_err(|error| error.to_string())
+}
+
+/// Validates a quest book, optionally using a user-selected item index.
+#[tauri::command]
+fn validate_quest_book(
+    book: QuestBook,
+    index_path: Option<String>,
+) -> Result<Vec<QuestIssue>, String> {
+    Ok(fixpack_core::validate_quest_book(
+        &book,
+        index_path.as_deref().map(Path::new),
+    ))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -72,6 +162,12 @@ pub fn run() {
             analyze_pack,
             save_report,
             save_overlap_decision,
+            load_quest_book,
+            preview_quest_book_save,
+            save_quest_book,
+            list_quest_backups,
+            restore_quest_backup,
+            validate_quest_book,
             mcp::start_mcp_server,
             mcp::stop_mcp_server,
             mcp::mcp_server_status

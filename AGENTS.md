@@ -6,10 +6,11 @@ FixPack — приложение для ручного и ИИ-ассистен�
 Minecraft: граф модов и зависимостей, поиск конфликтов, просмотр предметов/рецептов,
 редактор цепочек квестов.
 
-Текущий этап — **MVP 1: импорт сборки + граф модов**. Реализован локальный анализ:
+Текущий этап — **MVP 1 + квесты FTB Quests**. Реализован локальный анализ:
 инстансы Prism/MultiMC и папки с модами (NeoForge, Forge, Fabric), граф зависимостей,
 статический отчёт проблем, индекс предметов/рецептов, эвристики повторов функционала,
-MCP-сервер для вердиктов ИИ, ручные решения пользователя, экспорт отчёта.
+MCP-сервер для вердиктов ИИ, ручные решения пользователя, экспорт отчёта; а также
+импорт, редактирование и валидация книг квестов FTB Quests (SNBT, 1.20.x/1.21.x).
 
 ## Стек
 
@@ -29,7 +30,9 @@ crates/fixpack-core/       # всё, что не зависит от Tauri
     version.rs             # VersionRange: Maven-диапазоны (NeoForge) и Fabric-предикаты
     metadata.rs            # LoaderKind, DependencyKind, Dependency, JarFingerprint, ModDescriptor
     pack.rs                # PackInfo, PackMod, LoadedPack, PackFormat
-    quest.rs               # домен квестов FTB Quests: книга/главы/квесты/задачи/награды, RawTag, hex-id
+    quest/                 # домен квестов FTB Quests: книга/главы/квесты/задачи/награды,
+                           # RawTag, hex-id, lang-модель (mod.rs); таблицы наград (reward_table.rs);
+                           # правила валидации и QuestIssue (validate.rs)
     issue.rs               # Issue, IssueKind, Severity
     analysis.rs            # analyze/analyze_with_items -> PackAnalysis
     items.rs               # дубли, правила CATEGORIES, jar-сигнатуры, Jaccard, IndexSimilarity
@@ -40,33 +43,37 @@ crates/fixpack-core/       # всё, что не зависит от Tauri
     fabric.rs              # парсер fabric.mod.json
     neoforge.rs            # парсер META-INF/(neoforge.)mods.toml
     snbt.rs                # SNBT-парсер/писатель FTB (порядок, комментарии, round-trip)
+    quest_book.rs          # импорт/сохранение книги квестов: снимки, конфликты, бэкапы, атомарная запись
     index.rs               # поиск/чтение fixpack-index.json, кэш по sha1
     review.rs              # чтение/запись fixpack-overlaps-review/manual.json
     fingerprint.rs         # дешёвый отпечаток входов анализа (mtime/size)
     sha1.rs                # потоковый SHA-1 для ключей кэша (не для безопасности)
-  src/application.rs       # сценарии load_and_analyze*, save_ai_*, save_overlap_decision*
+  src/application.rs       # сценарии load_and_analyze*, save_ai_*, save_overlap_decision*, книги квестов
   src/lib.rs               # публичные реэкспорты fixpack-core
   tests/                   # интеграционные тесты через временные фикстуры
+    quests.rs              # импорт/сохранение книги квестов, round-trip, конфликты, бэкапы
 crates/fixpack-mcp/        # MCP-сервер (stdio + HTTP fallback): транспорт + кэш анализа
   src/lib.rs               # JSON-RPC диспетчер, инструменты, кэш PackAnalysis, HTTP-транспорт
   src/main.rs              # CLI: --pack, --index, --cache-dir, --http
   tests/mcp.rs             # тесты протокола, инструментов, HTTP и stdio
 src-tauri/                 # композиция: Tauri-команды, capabilities, конфиг, app-cache
-  src/lib.rs               # analyze_pack, save_overlap_decision, save_report
+  src/lib.rs               # analyze_pack, save_overlap_decision, save_report + команды книги квестов
   src/mcp.rs               # запуск/остановка/статус sidecar fixpack-mcp
 scripts/
   stage-mcp-sidecar.sh     # staged-бинарник fixpack-mcp для Tauri externalBin
 src/                       # React-фронтенд
   lib/types.ts             # типы ответа ядра (синхронны с serde camelCase)
   lib/ipc.ts               # все вызовы invoke/диалогов — только здесь
+  lib/questEditor.ts       # reducer undo/redo, конструкторы квестов, дублирование с переводами
   lib/layout.ts            # раскладка графа (слои по глубине зависимостей)
   lib/format.ts            # русские подписи, склонения
   lib/report.ts            # Markdown/JSON отчёт
   components/              # Welcome, PackHeader, ModGraph, ModNodeView, ModsTab,
-                           # ModDetails, ItemsTab, OverlapsTab, McpPanel, IssuesTab
+                           # ModDetails, ItemsTab, OverlapsTab, McpPanel, IssuesTab,
+                           # QuestsTab (вкладка «Квесты»: канвас, инспектор, валидация, бэкапы)
   App.tsx, styles.css
 tools/fixpack-export/      # Gradle multi-project: common + NeoForge-мод /fixpack export (1.20.1, 1.21.1) + README
-docs/                      # PLAN.md, INDEX_FORMAT.md, OVERLAP_REVIEW_FORMAT.md, MCP.md, ARCHITECTURE.md
+docs/                      # PLAN.md, INDEX_FORMAT.md, OVERLAP_REVIEW_FORMAT.md, MCP.md, ARCHITECTURE.md, QUESTS_FORMAT.md
 ```
 
 ## Границы слоёв
@@ -77,10 +84,12 @@ docs/                      # PLAN.md, INDEX_FORMAT.md, OVERLAP_REVIEW_FORMAT.md,
 - `domain/*` не импортирует adapters, application, Tauri, serde_json/zip/toml и не делает I/O.
   Serde-производные на выходных DTO допустимы, но без логики сериализации.
 - `adapters/*` превращает файлы в доменные типы; ошибки адаптеров (`PackLoadError`, `JarError`,
-  `IndexLoadError`, `ReviewError`) не протекают наружу — `application` мапит их в `ImportError`
+  `IndexLoadError`, `ReviewError`, `QuestBookError`) не протекают наружу — `application` мапит их в `ImportError`
   (ошибки индекса не валят импорт: попадают в `ItemIndexView.error`/`error_kind`).
 - `application.rs` — сценарии `load_and_analyze*`, `save_ai_verdict*`,
-  `save_ai_suggested_pair*`, `save_overlap_decision*`; оркестрация без бизнес-правил.
+  `save_ai_suggested_pair*`, `save_overlap_decision*`, книги квестов (`load_quest_book`,
+  `preview_quest_book_save`, `save_quest_book`, `list_quest_backups`, `restore_quest_backup`,
+  `validate_quest_book`); оркестрация без бизнес-правил.
 - `crates/fixpack-mcp` — транспортная оболочка (JSON-RPC, инструменты, HTTP) с внутренним
   кэшем `PackAnalysis` по отпечатку входов; вызывает только сценарии `fixpack-core`,
   логики анализа не содержит.
@@ -118,7 +127,7 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
 - Идентификаторы, имена файлов и код — на английском.
 - UI, сообщения об ошибках и `Issue.message` — на русском.
 - Ошибки — явные enum-типы (`ImportError`, `PackLoadError`, `JarError`, `IndexLoadError`,
-  `ReviewError`), не строки-заглушки.
+  `ReviewError`, `QuestBookError`), не строки-заглушки.
 - Неизвестные версии/диапазоны не должны давать ложных конфликтов: `VersionRange::Unparsed`
   и `None` в `matches()` означают «проверить нельзя», а не «не подходит».
 - Встроенные цели зависимостей (`minecraft`, `neoforge`/`forge`, `fabricloader`, `java`)
@@ -194,6 +203,33 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
   stdio-конфига),
   список проблем, карточка мода с зависимостями, кнопка «Обновить» в шапке
   (перечитывает сборку и вердикты после работы агента), экспорт отчёта в `.md`/`.json`.
+- Квесты FTB Quests (этап 2):
+  - импорт книги из инстанса (`config/ftbquests/quests`: `data.snbt`, `chapter_groups.snbt`,
+    `chapters/*.snbt`, `reward_tables/*.snbt`, плоский `lang/<locale>.snbt`); профиль
+    1.20.x/1.21.x определяется по признакам, JSON5/main 26.1+ и `version != 13` —
+    только чтение с объяснением; прогресс игроков хранится в мире и в книгу не входит;
+  - домен (`domain/quest/`): книга/главы/квесты/задачи/награды/таблицы наград, lang-модель
+    с `rawLists`, `RawCompound`/`RawTag` сохраняют порядок полей, комментарии и неизвестные
+    поля, `HexId` (`%016X`, регистронезависимый) с детерминированной генерацией новых id;
+    `adapters/snbt.rs` — собственный парсер/писатель SNBT (лимиты 128 МиБ/глубина 64,
+    комментарии в списках/массивах, round-trip; см. `docs/QUESTS_FORMAT.md`);
+  - валидация (`domain/quest/validate.rs`, `validate_quest_book`): битые ссылки, дубли id
+    (вкл. таблицы наград/записи/изображения), циклы/самоссылки, недостижимые и
+    заблокированные квесты, отсутствие задач/наград, нулевые количества, id предметов по
+    индексу (если передан), дубли заголовков (вкл. Modern-переводы), отсутствие описания,
+    наложение координат; severity error/warning/info, привязка к квесту/главе;
+  - сохранение (`adapters/quest_book.rs`): preflight-дифф (`preview_quest_book_save`),
+    бэкап `.fixpack-backups/<timestamp>/` (лимит 10), атомарная запись только изменённых
+    файлов (`sync_all`), проверка конфликтов по SHA-1-снимкам экземпляра (`FileSnapshot` из
+    `LoadedQuestBook`), повторное чтение и валидация (`QuestSaveResult.issues`),
+    восстановление бэкапа через staging; round-trip без потерь (комментарии/порядок/
+    неизвестные поля, вкл. комментарии внутри lang-списков);
+  - IPC-команды `load_quest_book`, `preview_quest_book_save`, `save_quest_book`,
+    `list_quest_backups`, `restore_quest_backup`, `validate_quest_book` и вкладка
+    «Квесты» (`QuestsTab.tsx`, `questEditor.ts`): канвас `@xyflow/react` с рёбрами
+    зависимостей и `quest_links`, инспектор, undo/redo, панель валидации с переходом к
+    проблеме, поиск по заголовкам/id/предметам, dirty-индикатор, диалог сохранения со
+    списком изменённых файлов и бэкапами; напоминание закрыть игру.
 
 ## Известные ограничения
 
@@ -244,6 +280,18 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
   lang-ключа) — `low`. `indexSimilarities` и jar-пересечения дают `medium`/`low`
   (одиночный слабый сигнал отбрасывается), `high` — только curated-правила; эвристики не
   являются `Issue`. Правила категорий покрывают только каталог `CATEGORIES` и ключевые слова.
+- Квесты: прогресс (TeamData) хранится в мире, не в книге — FixPack его не читает и не
+  трогает. Книги `main` 26.1+ (JSON5/split-lang) и с `version != 13` открываются только на
+  чтение. Редактор поддерживает базовые операции: создание/удаление/дублирование квестов
+  (для Modern-книг переводы дублируются под новые ключи), зависимости, задачи
+  item/checkmark, награды item/xp/command; неизвестные типы задач/наград — только
+  raw-просмотр. Не реализовано: создание/правка глав и групп, перенос квестов между
+  главами, редактирование `quest_links`/`images`, редактор переводов, специализированные
+  типы задач/наград не редактируются (поля сохраняются в raw; raw-просмотр есть только у
+  неизвестных типов, известные-но-неподдержанные показывают только заголовок и удаление).
+  Канвас рендерит выбранную главу (вся книга разом не выводится); lang-правки
+  Modern-книги идут через inline-значения (ядро раскладывает по lang); `autofocus` и
+  прочие поля глав не редактируются (raw-редактора глав в UI нет).
 
 ## Дорожная карта
 
@@ -252,8 +300,11 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
 1. **Индекс предметов + повторы функционала** — DoD закрыт (export-мод 0.2.0 с
    `creativeTab`, кэш по sha1, фильтры предметов и повторов, Jaccard, сигнатуры jar с
    lang-ключами, многосигнальный скоринг с `low`, MCP-сервер вердиктов ИИ, ручные
-   решения). Этап 1D (токен-эффективность MCP) закрыт; следующий шаг — этап 2 (квесты).
+   решения). Этап 1D (токен-эффективность MCP) закрыт; следующий шаг — остатки этапа 2 (см. ограничения).
 2. **M4:** импорт `.mrpack` (Modrinth) и CurseForge zip — API-клиент, keyring, кэш jar.
-3. **Квесты FTB Quests (1.20.x/1.21.x):** домен, SNBT-адаптер, импорт/редактор, валидация по индексу.
+3. **Квесты FTB Quests (1.20.x/1.21.x)** — основная часть реализована: домен, SNBT-адаптер,
+   импорт/валидация, редактор базовых операций, бэкапы и восстановление; остаются создание/
+   правка глав и групп, переносы между главами, `quest_links`/`images`, редактор переводов и
+   специализированные типы задач/наград (см. ограничения).
 4. **Оптимизация под FPS:** статические правила по модам/конфигам, затем Spark/логи.
 5. **Конфликты v2** и **ИИ-ассистент** (tool-calling к графу и индексу).

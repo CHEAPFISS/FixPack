@@ -1,0 +1,585 @@
+import type {
+  ItemStackValue,
+  ItemTaskFields,
+  LangEntry,
+  LangFile,
+  LangRawList,
+  LangValue,
+  Quest,
+  QuestBook,
+  QuestBookProfile,
+  QuestReward,
+  QuestRewardKind,
+  QuestTask,
+  QuestTaskKind,
+  QuestText,
+} from "./types";
+
+/** Maximum number of undo snapshots kept in memory. */
+const HISTORY_LIMIT = 50;
+
+export interface QuestEditorState {
+  book: QuestBook | null;
+  /** Last loaded/saved book used to detect unsaved changes. */
+  saved: QuestBook | null;
+  past: QuestBook[];
+  future: QuestBook[];
+}
+
+export const initialQuestEditorState: QuestEditorState = {
+  book: null,
+  saved: null,
+  past: [],
+  future: [],
+};
+
+export type QuestEditorAction =
+  | { type: "load"; book: QuestBook }
+  | { type: "commit"; book: QuestBook }
+  | { type: "undo" }
+  | { type: "redo" }
+  | { type: "saved"; book: QuestBook };
+
+export function questEditorReducer(
+  state: QuestEditorState,
+  action: QuestEditorAction,
+): QuestEditorState {
+  switch (action.type) {
+    case "load":
+    case "saved":
+      return {
+        book: action.book,
+        saved: action.book,
+        past: [],
+        future: [],
+      };
+    case "commit": {
+      if (!state.book) {
+        // commit без загруженной книги не создаёт «чистое» состояние:
+        // базовая линия остаётся пустой, поэтому книга считается изменённой.
+        return { ...state, book: action.book, saved: null, past: [], future: [] };
+      }
+      const past = [...state.past, state.book].slice(-HISTORY_LIMIT);
+      return {
+        ...state,
+        book: action.book,
+        past,
+        future: [],
+      };
+    }
+    case "undo": {
+      if (!state.book || state.past.length === 0) {
+        return state;
+      }
+      const previous = state.past[state.past.length - 1];
+      return {
+        ...state,
+        book: previous,
+        past: state.past.slice(0, -1),
+        future: [state.book, ...state.future],
+      };
+    }
+    case "redo": {
+      if (!state.book || state.future.length === 0) {
+        return state;
+      }
+      const [next, ...rest] = state.future;
+      return {
+        ...state,
+        book: next,
+        past: [...state.past, state.book].slice(-HISTORY_LIMIT),
+        future: rest,
+      };
+    }
+  }
+}
+
+export function isQuestEditorDirty(state: QuestEditorState): boolean {
+  return state.book !== null && state.book !== state.saved;
+}
+
+// ---------------------------------------------------------------------------
+// Ids
+// ---------------------------------------------------------------------------
+
+const HEX_ID_PATTERN = /^[0-9A-Fa-f]{16}$/;
+
+function isValidHexId(value: string): boolean {
+  return HEX_ID_PATTERN.test(value.trim());
+}
+
+function addId(used: Set<string>, value: string) {
+  used.add(value.toUpperCase());
+}
+
+/** Collects every object id in the book (groups, chapters, links, images,
+ * quests, tasks, rewards, reward tables and table entries). */
+export function collectUsedIds(book: QuestBook): Set<string> {
+  const used = new Set<string>();
+  for (const group of book.chapterGroups) {
+    addId(used, group.id);
+  }
+  for (const chapter of book.chapters) {
+    addId(used, chapter.id);
+    for (const image of chapter.images) {
+      if (image.id) {
+        addId(used, image.id);
+      }
+    }
+    for (const link of chapter.questLinks) {
+      addId(used, link.id);
+    }
+    for (const quest of chapter.quests) {
+      addId(used, quest.id);
+      for (const task of quest.tasks) {
+        addId(used, task.id);
+      }
+      for (const reward of quest.rewards) {
+        addId(used, reward.id);
+      }
+    }
+  }
+  for (const table of book.rewardTables) {
+    addId(used, table.id);
+    for (const entry of table.rewards) {
+      if (entry.id) {
+        addId(used, entry.id);
+      }
+    }
+  }
+  return used;
+}
+
+/**
+ * Deterministic FNV-1a id generator matching the domain rule: uppercase 16-hex
+ * `%016X`, positive long (top bit unset), reserved 0/1 skipped, collisions avoided.
+ */
+export function generateHexId(used: Set<string>, seed: string): string {
+  let attempt = 0;
+  while (true) {
+    const bytes = new TextEncoder().encode(`${seed}#${attempt}`);
+    let hash = 0xcbf29ce484222325n;
+    for (const byte of bytes) {
+      hash ^= BigInt(byte);
+      hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+    }
+    let value = hash & 0x7fffffffffffffffn;
+    if (value <= 1n) {
+      value += 2n;
+    }
+    const id = value.toString(16).toUpperCase().padStart(16, "0");
+    if (!used.has(id)) {
+      used.add(id);
+      return id;
+    }
+    attempt += 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Book/quest immutable updates
+// ---------------------------------------------------------------------------
+
+export function updateChapter(
+  book: QuestBook,
+  chapterId: string,
+  updater: (chapter: QuestBook["chapters"][number]) => QuestBook["chapters"][number],
+): QuestBook {
+  return {
+    ...book,
+    chapters: book.chapters.map((chapter) =>
+      chapter.id === chapterId ? updater(chapter) : chapter,
+    ),
+  };
+}
+
+export function updateQuest(
+  book: QuestBook,
+  chapterId: string,
+  questId: string,
+  updater: (quest: Quest) => Quest,
+): QuestBook {
+  return updateChapter(book, chapterId, (chapter) => ({
+    ...chapter,
+    quests: chapter.quests.map((quest) => (quest.id === questId ? updater(quest) : quest)),
+  }));
+}
+
+export function updateTask(quest: Quest, taskId: string, updater: (task: QuestTask) => QuestTask): Quest {
+  return {
+    ...quest,
+    tasks: quest.tasks.map((task) => (task.id === taskId ? updater(task) : task)),
+  };
+}
+
+export function updateReward(
+  quest: Quest,
+  rewardId: string,
+  updater: (reward: QuestReward) => QuestReward,
+): Quest {
+  return {
+    ...quest,
+    rewards: quest.rewards.map((reward) => (reward.id === rewardId ? updater(reward) : reward)),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers (QuestText inline <-> lang keys)
+// ---------------------------------------------------------------------------
+
+function lookupTranslationLines(book: QuestBook, key: string): string[] | null {
+  const fallback = book.defaults.fallbackLocale ?? "en_us";
+  const locales: string[] = [];
+  for (const locale of [fallback, "en_us"]) {
+    if (!locales.includes(locale)) {
+      locales.push(locale);
+    }
+  }
+  for (const file of book.translations) {
+    if (!locales.includes(file.locale)) {
+      locales.push(file.locale);
+    }
+  }
+  for (const locale of locales) {
+    const file = book.translations.find((translation) => translation.locale === locale);
+    if (!file) {
+      continue;
+    }
+    for (const entry of file.entries) {
+      if ("field" in entry && entry.field.key === key) {
+        const value = entry.field.value;
+        return "string" in value ? [value.string] : value.list;
+      }
+    }
+  }
+  return null;
+}
+
+export function textDisplay(
+  text: QuestText | null | undefined,
+  book: QuestBook,
+  fallback = "",
+): string {
+  if (!text) {
+    return fallback;
+  }
+  if ("inline" in text) {
+    return text.inline.join("\n");
+  }
+  const lines = lookupTranslationLines(book, text.langKey);
+  return lines ? lines.join("\n") : fallback;
+}
+
+export function questDisplayTitle(book: QuestBook, quest: Quest): string {
+  return textDisplay(quest.title, book, "Без названия");
+}
+
+export function chapterDisplayTitle(book: QuestBook, chapter: QuestBook["chapters"][number]): string {
+  return textDisplay(chapter.title, book, chapter.filename || chapter.id);
+}
+
+export function inlineText(value: string, asList: boolean): QuestText | null {
+  if (!asList) {
+    return value.trim().length === 0 ? null : { inline: [value] };
+  }
+  const lines = value.split("\n");
+  return lines.some((line) => line.trim().length > 0) ? { inline: lines } : null;
+}
+
+// ---------------------------------------------------------------------------
+// Item helpers
+// ---------------------------------------------------------------------------
+
+export function itemIdOf(item: ItemStackValue | null | undefined): string {
+  if (!item) {
+    return "";
+  }
+  if ("id" in item && typeof item.id === "string") {
+    return item.id;
+  }
+  if ("legacyCompound" in item) {
+    return item.legacyCompound.id;
+  }
+  if ("components" in item) {
+    return item.components.id;
+  }
+  return "";
+}
+
+export function setItemId(
+  item: ItemStackValue | null,
+  id: string,
+  profile: QuestBookProfile,
+): ItemStackValue | null {
+  const trimmed = id.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (item && "legacyCompound" in item) {
+    return { legacyCompound: { ...item.legacyCompound, id: trimmed } };
+  }
+  if (item && "components" in item) {
+    return { components: { ...item.components, id: trimmed } };
+  }
+  if (item && "id" in item) {
+    return { id: trimmed };
+  }
+  return profile === "modern"
+    ? { components: { id: trimmed, count: 1, components: null } }
+    : { legacyCompound: { id: trimmed, count: 1, tag: null } };
+}
+
+// ---------------------------------------------------------------------------
+// Constructors for new objects
+// ---------------------------------------------------------------------------
+
+export function createQuest(id: string, x: number, y: number): Quest {
+  return {
+    id,
+    x,
+    y,
+    shape: null,
+    title: { inline: ["Новый квест"] },
+    subtitle: null,
+    description: null,
+    icon: null,
+    guidePage: null,
+    disableRecipeMod: null,
+    hideDependencyLines: null,
+    hideDependentLines: null,
+    minRequiredDependencies: null,
+    dependencies: [],
+    dependencyRequirement: null,
+    hideUntilDepsVisible: null,
+    hideUntilDepsComplete: null,
+    hideTextUntilComplete: null,
+    size: null,
+    iconScale: null,
+    optional: null,
+    minWidth: null,
+    canRepeat: null,
+    invisible: null,
+    invisibleUntilTasks: null,
+    ignoreRewardBlocking: null,
+    progressionMode: null,
+    hideDetailsUntilStartable: null,
+    requireSequentialTasks: null,
+    maxCompletableDependents: null,
+    hideLockIcon: null,
+    repeatCooldown: null,
+    tasks: [],
+    rewards: [],
+    raw: { entries: [] },
+  };
+}
+
+export const BASIC_TASK_KINDS = ["item", "checkmark"] as const;
+
+export type BasicTaskKind = (typeof BASIC_TASK_KINDS)[number];
+
+export const BASIC_REWARD_KINDS = ["item", "xp", "command"] as const;
+
+export type BasicRewardKind = (typeof BASIC_REWARD_KINDS)[number];
+
+export function defaultItemTaskFields(profile: QuestBookProfile): ItemTaskFields {
+  return {
+    item: setItemId(null, "minecraft:stone", profile),
+    count: "1",
+    consumeItems: false,
+    onlyFromCrafting: false,
+    matchNbt: false,
+    weakNbtMatch: false,
+    matchComponents: null,
+    taskScreenOnly: false,
+  };
+}
+
+export function createTask(
+  id: string,
+  kind: BasicTaskKind,
+  profile: QuestBookProfile,
+): QuestTask {
+  return {
+    id,
+    kind,
+    optionalTask: null,
+    item: kind === "item" ? defaultItemTaskFields(profile) : null,
+    raw: { entries: [] },
+  };
+}
+
+export function createReward(
+  id: string,
+  kind: BasicRewardKind,
+  profile: QuestBookProfile,
+): QuestReward {
+  return {
+    id,
+    kind,
+    item: kind === "item" ? setItemId(null, "minecraft:diamond", profile) : null,
+    count: kind === "item" ? "1" : null,
+    randomBonus: null,
+    xp: kind === "xp" ? "10" : null,
+    tableId: null,
+    command: null,
+    weight: null,
+    teamReward: null,
+    auto: null,
+    excludeFromClaimAll: null,
+    ignoreRewardBlocking: null,
+    disableRewardScreenBlur: null,
+    raw: { entries: [] },
+  };
+}
+
+function makeQuestRef(id: string): { target: string | null; raw: string } {
+  const trimmed = id.trim();
+  return {
+    target: isValidHexId(trimmed) ? trimmed : null,
+    raw: trimmed,
+  };
+}
+
+export function addDependency(quest: Quest, dependencyId: string): Quest {
+  if (!dependencyId || quest.id === dependencyId) {
+    return quest;
+  }
+  const exists = quest.dependencies.some(
+    (dependency) => (dependency.target ?? dependency.raw) === dependencyId,
+  );
+  if (exists) {
+    return quest;
+  }
+  return {
+    ...quest,
+    dependencies: [...quest.dependencies, makeQuestRef(dependencyId)],
+  };
+}
+
+function deepClone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function cloneLangList(list: LangRawList): LangRawList {
+  return deepClone(list);
+}
+
+function duplicateModernTranslations(book: QuestBook, copy: Quest): QuestBook {
+  if (book.profile !== "modern") {
+    return book;
+  }
+  const fields = [
+    ["title", "title"],
+    ["subtitle", "quest_subtitle"],
+    ["description", "quest_desc"],
+  ] as const;
+  let translations = book.translations;
+  let changed = false;
+  for (const [field, suffix] of fields) {
+    const text = copy[field];
+    if (!text || !("langKey" in text)) {
+      continue;
+    }
+    const oldKey = text.langKey;
+    const newKey = `quest.${copy.id}.${suffix}`;
+    copy[field] = { langKey: newKey };
+    translations = translations.map((file) => {
+      let entryChanged = false;
+      const entries: LangEntry[] = [];
+      for (const entry of file.entries) {
+        entries.push(entry);
+        if ("field" in entry && entry.field.key === oldKey) {
+          const clonedValue = deepClone<LangValue>(entry.field.value);
+          entries.push({
+            field: { key: newKey, value: clonedValue },
+          });
+          entryChanged = true;
+        }
+      }
+      let rawLists = file.rawLists;
+      if (rawLists) {
+        const clonedRaw: LangRawList[] = [];
+        for (const list of rawLists) {
+          clonedRaw.push(list);
+          if (list.key === oldKey) {
+            const cloned = cloneLangList(list);
+            cloned.key = newKey;
+            clonedRaw.push(cloned);
+            entryChanged = true;
+          }
+        }
+        rawLists = clonedRaw;
+      }
+      if (!entryChanged) {
+        return file;
+      }
+      changed = true;
+      const updated: LangFile = {
+        ...file,
+        entries,
+      };
+      if (rawLists) {
+        updated.rawLists = rawLists;
+      }
+      return updated;
+    });
+  }
+  if (!changed) {
+    return book;
+  }
+  return { ...book, translations };
+}
+
+function questLangKeys(questId: string): string[] {
+  return [
+    `quest.${questId}.title`,
+    `quest.${questId}.quest_subtitle`,
+    `quest.${questId}.quest_desc`,
+  ];
+}
+
+function hasQuestLangKeys(book: QuestBook, questId: string): boolean {
+  const keys = questLangKeys(questId);
+  return book.translations.some((file) => {
+    const hasField = file.entries.some(
+      (entry) => "field" in entry && keys.includes(entry.field.key),
+    );
+    const hasRaw = (file.rawLists ?? []).some((list) => keys.includes(list.key));
+    return hasField || hasRaw;
+  });
+}
+
+export function duplicateQuest(
+  book: QuestBook,
+  quest: Quest,
+  used: Set<string>,
+): { book: QuestBook; quest: Quest } {
+  const copy = JSON.parse(JSON.stringify(quest)) as Quest;
+  const seed = `quest-duplicate:${quest.id}`;
+  let newQuestId = generateHexId(used, seed);
+  while (hasQuestLangKeys(book, newQuestId)) {
+    newQuestId = generateHexId(used, seed);
+  }
+  copy.id = newQuestId;
+  copy.x = quest.x + 1;
+  copy.y = quest.y + 1;
+  copy.tasks = copy.tasks.map((task) => ({
+    ...task,
+    id: generateHexId(used, `task-duplicate:${task.id}`),
+  }));
+  copy.rewards = copy.rewards.map((reward) => ({
+    ...reward,
+    id: generateHexId(used, `reward-duplicate:${reward.id}`),
+  }));
+  // Raw nodes stay attached; typed fields (id/title/etc.) are written over them.
+  const nextBook = duplicateModernTranslations(book, copy);
+  return { book: nextBook, quest: copy };
+}
+
+export function isUnknownTaskKind(kind: QuestTaskKind): boolean {
+  return typeof kind === "object";
+}
+
+export function isUnknownRewardKind(kind: QuestRewardKind): boolean {
+  return typeof kind === "object";
+}

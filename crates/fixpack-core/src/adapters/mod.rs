@@ -7,6 +7,7 @@ pub mod index;
 pub mod jar;
 pub mod neoforge;
 pub mod pack;
+pub mod quest_book;
 pub mod review;
 pub mod sha1;
 mod snbt;

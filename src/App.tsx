@@ -16,15 +16,17 @@ import { ModGraph } from "./components/ModGraph";
 import { ModsTab } from "./components/ModsTab";
 import { OverlapsTab } from "./components/OverlapsTab";
 import { PackHeader } from "./components/PackHeader";
+import { QuestsTab } from "./components/QuestsTab";
 import { Welcome } from "./components/Welcome";
 
-type Tab = "graph" | "mods" | "items" | "overlaps" | "issues";
+type Tab = "graph" | "mods" | "items" | "overlaps" | "quests" | "issues";
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: "graph", label: "Граф" },
   { id: "mods", label: "Моды" },
   { id: "items", label: "Предметы" },
   { id: "overlaps", label: "Повторы" },
+  { id: "quests", label: "Квесты" },
   { id: "issues", label: "Проблемы" },
 ];
 
@@ -41,6 +43,7 @@ export default function App() {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [showIsolated, setShowIsolated] = useState(false);
   const [indexOverride, setIndexOverride] = useState<string | null>(null);
+  const [questsDirty, setQuestsDirty] = useState(false);
 
   const modsByKey = useMemo(
     () => new Map((analysis?.mods ?? []).map((mod) => [mod.key, mod])),
@@ -57,6 +60,14 @@ export default function App() {
   }, [analysis]);
 
   async function handlePick() {
+    if (
+      questsDirty &&
+      !window.confirm(
+        "В книге квестов есть несохранённые изменения. Открыть другую сборку без сохранения?",
+      )
+    ) {
+      return;
+    }
     setStatusMessage(null);
     try {
       const directory = await pickPackDirectory();
@@ -165,6 +176,19 @@ export default function App() {
 
   const selectedMod = selectedKey ? (modsByKey.get(selectedKey) ?? null) : null;
 
+  function handleSelectTab(nextTab: Tab) {
+    if (tab === "quests" && nextTab !== "quests" && questsDirty) {
+      if (
+        !window.confirm(
+          "В книге квестов есть несохранённые изменения. Перейти без сохранения?",
+        )
+      ) {
+        return;
+      }
+    }
+    setTab(nextTab);
+  }
+
   return (
     <div className="app">
       <PackHeader
@@ -189,9 +213,12 @@ export default function App() {
             key={item.id}
             type="button"
             className={`tab ${tab === item.id ? "active" : ""}`}
-            onClick={() => setTab(item.id)}
+            onClick={() => handleSelectTab(item.id)}
           >
             {item.label}
+            {item.id === "quests" && questsDirty && (
+              <span className="tab-count">!</span>
+            )}
             {item.id === "issues" && analysis.issues.length > 0 && (
               <span className={`tab-count ${analysis.summary.errorsCount > 0 ? "has-errors" : ""}`}>
                 {analysis.issues.length}
@@ -238,6 +265,13 @@ export default function App() {
               onDecideOverlap={handleDecideOverlap}
             />
           )}
+          {tab === "quests" && (
+            <QuestsTab
+              packPath={analysis.pack.sourcePath}
+              indexPath={indexOverride}
+              onDirtyChange={setQuestsDirty}
+            />
+          )}
           {tab === "issues" && (
             <IssuesTab
               issues={analysis.issues}
@@ -246,7 +280,7 @@ export default function App() {
             />
           )}
         </section>
-        {selectedMod && (
+        {selectedMod && tab !== "quests" && (
           <ModDetails
             mod={selectedMod}
             modsByKey={modsByKey}

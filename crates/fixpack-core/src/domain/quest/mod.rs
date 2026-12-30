@@ -10,6 +10,95 @@ use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
+pub mod reward_table;
+pub mod validate;
+
+use reward_table::RewardTable;
+
+/// Serde-хелперы для `i64`: в JSON пишутся строкой (без потери точности в JS),
+/// при чтении принимаются и строка, и число.
+pub(crate) mod long_serde {
+    use serde::de::{self, Deserializer};
+    use serde::ser::Serializer;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Number(i64),
+        Text(String),
+    }
+
+    impl Repr {
+        fn into_i64<E: de::Error>(self) -> Result<i64, E> {
+            match self {
+                Self::Number(value) => Ok(value),
+                Self::Text(text) => text.trim().parse::<i64>().map_err(E::custom),
+            }
+        }
+    }
+
+    pub fn serialize<S: Serializer>(value: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+        Repr::deserialize(deserializer)?.into_i64()
+    }
+
+    pub mod opt {
+        use super::Repr;
+        use serde::de::Deserializer;
+        use serde::ser::Serializer;
+        use serde::{Deserialize, Serialize};
+
+        pub fn serialize<S: Serializer>(
+            value: &Option<i64>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            value
+                .as_ref()
+                .map(|value| value.to_string())
+                .serialize(serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<i64>, D::Error> {
+            Option::<Repr>::deserialize(deserializer)?
+                .map(|repr| repr.into_i64())
+                .transpose()
+        }
+    }
+
+    pub mod vec {
+        use super::Repr;
+        use serde::de::Deserializer;
+        use serde::ser::Serializer;
+        use serde::{Deserialize, Serialize};
+
+        pub fn serialize<S: Serializer>(
+            values: &Vec<i64>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .serialize(serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<i64>, D::Error> {
+            Vec::<Repr>::deserialize(deserializer)?
+                .into_iter()
+                .map(Repr::into_i64)
+                .collect()
+        }
+    }
+}
+
 /// Версия формата SNBT книги квестов FTB Quests (`version` в `data.snbt`).
 pub const QUEST_BOOK_FORMAT_VERSION: i32 = 13;
 
@@ -197,6 +286,8 @@ impl GroupRef {
 #[serde(rename_all = "camelCase")]
 pub struct TableRef {
     /// Числовой id таблицы (`None`, если исходный текст не разобран).
+    /// В JSON сериализуется строкой, чтобы не терять точность `i64` в JS.
+    #[serde(with = "long_serde::opt")]
     pub id: Option<i64>,
     /// Исходный текст значения из SNBT.
     pub raw: String,
@@ -237,12 +328,12 @@ pub enum RawTag {
     Byte(i8),
     Short(i16),
     Int(i32),
-    Long(i64),
+    Long(#[serde(with = "long_serde")] i64),
     Float(f32),
     Double(f64),
     ByteArray(Vec<i8>),
     IntArray(Vec<i32>),
-    LongArray(Vec<i64>),
+    LongArray(#[serde(with = "long_serde::vec")] Vec<i64>),
     List(Vec<RawTag>),
     Compound(RawCompound),
     /// Комментарий как элемент списка SNBT (в числовых массивах не хранится).
@@ -382,6 +473,142 @@ impl QuestText {
     }
 }
 
+/// Значение записи файла локализации: строка или список строк.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LangValue {
+    String(String),
+    List(Vec<String>),
+}
+
+/// Запись файла локализации: комментарий или ключ со значением.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LangEntry {
+    /// Комментарий целиком, включая маркер (`//` или `#`).
+    Comment(String),
+    Field {
+        key: String,
+        value: LangValue,
+    },
+}
+
+/// Исходный список строк значения `lang` с комментариями между строками.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LangRawList {
+    pub key: String,
+    pub items: Vec<RawTag>,
+}
+
+/// Файл локализации `lang/<locale>.snbt` (1.21.x): упорядоченные записи с
+/// сохранением комментариев.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LangFile {
+    /// Локаль без `.snbt`, например `en_us`.
+    pub locale: String,
+    /// Записи в исходном порядке: поля и комментарии.
+    pub entries: Vec<LangEntry>,
+    /// Исходные списки строк (для splice-сохранения комментариев внутри них).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_lists: Vec<LangRawList>,
+}
+
+impl LangFile {
+    pub fn new(locale: impl Into<String>) -> Self {
+        Self {
+            locale: locale.into(),
+            entries: Vec::new(),
+            raw_lists: Vec::new(),
+        }
+    }
+
+    /// Исходный список строк ключа (с комментариями) для splice при записи.
+    pub fn raw_list(&self, key: &str) -> Option<&[RawTag]> {
+        self.raw_lists
+            .iter()
+            .find(|list| list.key == key)
+            .map(|list| list.items.as_slice())
+    }
+
+    /// Запоминает исходный список строк ключа.
+    pub fn set_raw_list(&mut self, key: impl Into<String>, items: Vec<RawTag>) {
+        let key = key.into();
+        if let Some(list) = self.raw_lists.iter_mut().find(|list| list.key == key) {
+            list.items = items;
+        } else {
+            self.raw_lists.push(LangRawList { key, items });
+        }
+    }
+
+    /// Первое значение ключа.
+    pub fn get(&self, key: &str) -> Option<&LangValue> {
+        self.entries.iter().find_map(|entry| match entry {
+            LangEntry::Field {
+                key: entry_key,
+                value,
+            } if entry_key == key => Some(value),
+            _ => None,
+        })
+    }
+
+    /// Строковое значение ключа (для `title`/`quest_subtitle`).
+    pub fn get_string(&self, key: &str) -> Option<&str> {
+        match self.get(key)? {
+            LangValue::String(text) => Some(text),
+            LangValue::List(_) => None,
+        }
+    }
+
+    /// Список строк значения ключа (для `quest_desc`/`chapter_subtitle`).
+    pub fn get_list(&self, key: &str) -> Option<&[String]> {
+        match self.get(key)? {
+            LangValue::List(lines) => Some(lines),
+            LangValue::String(_) => None,
+        }
+    }
+
+    /// Устанавливает строковое значение ключа, сохраняя позицию и порядок
+    /// остальных записей; новый ключ добавляется в конец.
+    pub fn set_string(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.set_value(key.into(), LangValue::String(value.into()));
+    }
+
+    /// Устанавливает значение-список строк.
+    pub fn set_list(&mut self, key: impl Into<String>, lines: Vec<String>) {
+        self.set_value(key.into(), LangValue::List(lines));
+    }
+
+    /// Удаляет запись ключа (и связанный исходный raw-список, если есть),
+    /// возвращает `true`, если запись была удалена.
+    pub fn remove(&mut self, key: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(
+            |entry| !matches!(entry, LangEntry::Field { key: entry_key, .. } if entry_key == key),
+        );
+        self.raw_lists.retain(|list| list.key != key);
+        self.entries.len() != before
+    }
+
+    /// Устанавливает значение ключа (строка или список).
+    pub fn set_value(&mut self, key: String, value: LangValue) {
+        for entry in &mut self.entries {
+            if let LangEntry::Field {
+                key: entry_key,
+                value: entry_value,
+            } = entry
+            {
+                if entry_key == &key {
+                    *entry_value = value;
+                    return;
+                }
+            }
+        }
+        self.entries.push(LangEntry::Field { key, value });
+    }
+}
+
 /// Поле квеста, для которого строится ключ локализации 1.21.x.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -429,7 +656,8 @@ pub enum ItemStackValue {
 pub struct ItemTaskFields {
     /// Поле `item`: строка `ns:id` (1.20.x) или compound предмета.
     pub item: Option<ItemStackValue>,
-    /// Количество в задаче (NBT long, отдельно от стека).
+    /// Количество в задаче (NBT long, отдельно от стека); в JSON — строка.
+    #[serde(with = "long_serde::opt")]
     pub count: Option<i64>,
     /// Тристат `consume_items` (1.20.x).
     pub consume_items: Option<bool>,
@@ -663,8 +891,11 @@ pub struct QuestReward {
     pub kind: QuestRewardKind,
     /// Предмет награды (строка 1.20.x или compound 1.21.x).
     pub item: Option<ItemStackValue>,
+    #[serde(with = "long_serde::opt")]
     pub count: Option<i64>,
+    #[serde(with = "long_serde::opt")]
     pub random_bonus: Option<i64>,
+    #[serde(with = "long_serde::opt")]
     pub xp: Option<i64>,
     /// Ссылка на таблицу наград (`table_id`, NBT long).
     pub table_id: Option<TableRef>,
@@ -870,17 +1101,17 @@ pub struct QuestBook {
     pub chapter_groups: Vec<ChapterGroup>,
     /// Главы с квестами (`chapters/<filename>.snbt`).
     pub chapters: Vec<Chapter>,
+    /// Таблицы наград (`reward_tables/<filename>.snbt`).
+    pub reward_tables: Vec<RewardTable>,
+    /// Файлы локализации `lang/<locale>.snbt` (1.21.x).
+    pub translations: Vec<LangFile>,
     /// Неизвестные поля `data.snbt` и комментарии.
     pub raw: RawCompound,
 }
 
 impl QuestBook {
     /// Все id объектов книги в порядке обхода (группы, главы, изображения глав,
-    /// связи, квесты, задачи, награды).
-    ///
-    /// Таблицы наград и их награды в FTB Quests входят в то же глобальное
-    /// пространство id, но появляются в модели на этапе 5.3 — тогда `object_ids`
-    /// и `occupied_ids` расширятся на них.
+    /// связи, квесты, задачи, награды, таблицы наград и их записи).
     pub fn object_ids(&self) -> Vec<&HexId> {
         let mut ids = Vec::new();
         for group in &self.chapter_groups {
@@ -906,6 +1137,14 @@ impl QuestBook {
                 }
             }
         }
+        for table in &self.reward_tables {
+            ids.push(&table.id);
+            for entry in &table.rewards {
+                if let Some(id) = &entry.id {
+                    ids.push(id);
+                }
+            }
+        }
         ids
     }
 
@@ -921,8 +1160,8 @@ impl QuestBook {
         duplicates
     }
 
-    /// Множество занятых id книги (для `generate_hex_id`), регистронезависимое.
-    /// После этапа 5.3 включит также таблицы наград и их награды.
+    /// Множество занятых id книги (для `generate_hex_id`), регистронезависимое,
+    /// включая таблицы наград и их записи.
     pub fn occupied_ids(&self) -> HashSet<HexId> {
         self.object_ids().into_iter().cloned().collect()
     }
@@ -1149,6 +1388,8 @@ mod tests {
             },
             chapter_groups: vec![group],
             chapters: vec![chapter],
+            reward_tables: Vec::new(),
+            translations: Vec::new(),
             raw: raw_defaults,
         }
     }
@@ -1566,5 +1807,52 @@ mod tests {
             QuestTextField::Description.lang_key(&lowercase),
             "quest.00000000000000AB.quest_desc"
         );
+    }
+
+    #[test]
+    fn long_fields_serialize_as_json_strings_and_accept_numbers() {
+        let big = 7_197_061_527_498_167_330i64;
+
+        let table = TableRef::from_long(big);
+        let json = serde_json::to_value(&table).unwrap();
+        assert_eq!(json["id"], big.to_string());
+        let from_string: TableRef = serde_json::from_value(serde_json::json!({
+            "id": big.to_string(),
+            "raw": big.to_string()
+        }))
+        .unwrap();
+        assert_eq!(from_string.id, Some(big));
+        let from_number: TableRef = serde_json::from_value(serde_json::json!({
+            "id": big,
+            "raw": big.to_string()
+        }))
+        .unwrap();
+        assert_eq!(from_number.id, Some(big));
+        let none = serde_json::to_value(TableRef::parse_long("bad")).unwrap();
+        assert!(none["id"].is_null());
+
+        let long = RawTag::Long(big);
+        let json = serde_json::to_value(&long).unwrap();
+        assert_eq!(json["long"], big.to_string());
+        let long_from_string: RawTag = serde_json::from_value(serde_json::json!({
+            "long": big.to_string()
+        }))
+        .unwrap();
+        assert_eq!(long_from_string, RawTag::Long(big));
+        let long_from_number: RawTag =
+            serde_json::from_value(serde_json::json!({ "long": big })).unwrap();
+        assert_eq!(long_from_number, RawTag::Long(big));
+
+        let array = RawTag::LongArray(vec![big, -big]);
+        let json = serde_json::to_value(&array).unwrap();
+        assert_eq!(
+            json["longArray"],
+            serde_json::json!([big.to_string(), (-big).to_string()])
+        );
+        let array_from_numbers: RawTag = serde_json::from_value(serde_json::json!({
+            "longArray": [big, -big]
+        }))
+        .unwrap();
+        assert_eq!(array_from_numbers, array);
     }
 }

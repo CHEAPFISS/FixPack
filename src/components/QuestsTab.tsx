@@ -1,0 +1,2165 @@
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  Background,
+  BackgroundVariant,
+  Controls,
+  Handle,
+  MarkerType,
+  MiniMap,
+  Position,
+  ReactFlow,
+  applyNodeChanges,
+  type Connection,
+  type Edge,
+  type Node,
+  type NodeProps,
+  type NodeTypes,
+  type ReactFlowInstance,
+} from "@xyflow/react";
+
+import {
+  listQuestBackups,
+  loadQuestBook,
+  pickPackDirectory,
+  previewQuestBookSave,
+  restoreQuestBackup,
+  saveQuestBook,
+  validateQuestBook,
+} from "../lib/ipc";
+import {
+  BASIC_REWARD_KINDS,
+  BASIC_TASK_KINDS,
+  addDependency,
+  chapterDisplayTitle,
+  collectUsedIds,
+  createQuest,
+  createReward,
+  createTask,
+  defaultItemTaskFields,
+  duplicateQuest,
+  generateHexId,
+  inlineText,
+  isQuestEditorDirty,
+  isUnknownRewardKind,
+  isUnknownTaskKind,
+  itemIdOf,
+  questDisplayTitle,
+  questEditorReducer,
+  initialQuestEditorState,
+  setItemId,
+  textDisplay,
+  updateChapter,
+  updateQuest,
+  updateReward,
+  updateTask,
+  type BasicRewardKind,
+  type BasicTaskKind,
+} from "../lib/questEditor";
+import type {
+  Chapter,
+  LoadedQuestBook,
+  Quest,
+  QuestBackupInfo,
+  QuestBook,
+  QuestIssue,
+  QuestReward,
+  QuestRewardKind,
+  QuestSavePreview,
+  QuestSeverity,
+  QuestTask,
+  QuestTaskKind,
+  RawCompound,
+  RawTag,
+  UnsupportedBookReason,
+} from "../lib/types";
+
+const CELL = 160;
+
+const TASK_KIND_LABELS: Record<string, string> = {
+  item: "Предмет",
+  custom: "Другое",
+  xp: "Опыт",
+  dimension: "Измерение",
+  stat: "Статистика",
+  kill: "Убийство",
+  location: "Локация",
+  checkmark: "Отметка",
+  advancement: "Достижение",
+  observation: "Наблюдение",
+  biome: "Биом",
+  structure: "Структура",
+  gamestage: "Стадия игры",
+  fluid: "Жидкость",
+  interaction: "Взаимодействие",
+  forge_energy: "Энергия Forge/NeoForge",
+  tech_reborn_energy: "Энергия Tech Reborn",
+};
+
+const REWARD_KIND_LABELS: Record<string, string> = {
+  item: "Предмет",
+  choice: "Выбор",
+  all_table: "Вся таблица",
+  random: "Случайная награда",
+  loot: "Лут",
+  command: "Команда",
+  custom: "Другое",
+  xp: "Опыт",
+  xp_levels: "Уровни опыта",
+  advancement: "Достижение",
+  toast: "Уведомление",
+  gamestage: "Стадия игры",
+  currency: "Валюта",
+};
+
+function taskKindLabel(kind: QuestTaskKind): string {
+  if (typeof kind === "object") {
+    return `Неизвестный тип (${kind.unknown})`;
+  }
+  return TASK_KIND_LABELS[kind] ?? kind;
+}
+
+function rewardKindLabel(kind: QuestRewardKind): string {
+  if (typeof kind === "object") {
+    return `Неизвестный тип (${kind.unknown})`;
+  }
+  return REWARD_KIND_LABELS[kind] ?? kind;
+}
+
+function describeError(caught: unknown): string {
+  if (typeof caught === "string") {
+    return caught;
+  }
+  if (caught instanceof Error) {
+    return caught.message;
+  }
+  return String(caught);
+}
+
+function unsupportedMessage(reason: UnsupportedBookReason | null): string {
+  if (!reason) {
+    return "";
+  }
+  return "layout" in reason ? reason.layout : reason.version;
+}
+
+function rawNumber(raw: RawCompound, key: string): number | null {
+  const value = raw.entries.find(
+    (entry): entry is Extract<RawCompound["entries"][number], { field: { key: string } }> =>
+      "field" in entry && entry.field.key === key,
+  )?.field.value;
+  if (!value) {
+    return null;
+  }
+  return rawTagNumber(value);
+}
+
+function rawTagNumber(value: RawTag): number | null {
+  if (value === "end") {
+    return null;
+  }
+  if ("double" in value) return value.double;
+  if ("float" in value) return value.float;
+  if ("int" in value) return value.int;
+  if ("short" in value) return value.short;
+  if ("byte" in value) return value.byte;
+  if ("long" in value) {
+    const parsed = Number(value.long);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+const clamp = (value: number, min: number, max: number) =>
+  Math.min(max, Math.max(min, value));
+
+// ---------------------------------------------------------------------------
+// Canvas node view
+// ---------------------------------------------------------------------------
+
+interface QuestNodeData extends Record<string, unknown> {
+  title: string;
+  subtitle: string;
+  severity: QuestSeverity | null;
+  focused: boolean;
+  isLink: boolean;
+}
+
+type QuestFlowNode = Node<QuestNodeData, "questNode">;
+
+const nodeTypes: NodeTypes = {
+  questNode: QuestNodeView,
+};
+
+function QuestNodeView({ data, selected }: NodeProps<QuestFlowNode>) {
+  const classes = [
+    "quest-node",
+    selected ? "selected" : "",
+    data.isLink ? "quest-node-link" : "",
+    data.severity ? `issue-${data.severity}` : "",
+    data.focused ? "focused" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return (
+    <div className={classes}>
+      <Handle type="source" id="out" position={Position.Left} className="quest-handle" />
+      <div className="quest-node-title">{data.title}</div>
+      <div className="quest-node-sub">{data.subtitle}</div>
+      <Handle type="target" id="in" position={Position.Right} className="quest-handle" />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Small commit-on-blur inputs
+// ---------------------------------------------------------------------------
+
+interface CommitInputProps {
+  value: string;
+  onCommit: (value: string) => void;
+  placeholder?: string;
+}
+
+function CommitInput({ value, onCommit, placeholder }: CommitInputProps) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value]);
+  return (
+    <input
+      type="text"
+      value={draft}
+      placeholder={placeholder}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={() => {
+        if (draft !== value) {
+          onCommit(draft);
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.currentTarget.blur();
+        } else if (event.key === "Escape") {
+          setDraft(value);
+          event.currentTarget.blur();
+        }
+      }}
+    />
+  );
+}
+
+const INTEGER_PATTERN = /^\d+$/;
+
+interface CommitIntegerInputProps {
+  value: string;
+  onCommit: (value: string | null) => void;
+  placeholder?: string;
+}
+
+function CommitIntegerInput({ value, onCommit, placeholder }: CommitIntegerInputProps) {
+  const [draft, setDraft] = useState(value);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    setDraft(value);
+    setError(null);
+  }, [value]);
+  return (
+    <>
+      <input
+        type="text"
+        inputMode="numeric"
+        value={draft}
+        placeholder={placeholder}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          if (error) {
+            setError(null);
+          }
+        }}
+        onBlur={() => {
+          if (draft === value) {
+            return;
+          }
+          const trimmed = draft.trim();
+          if (trimmed.length === 0) {
+            setError(null);
+            onCommit(null);
+          } else if (!INTEGER_PATTERN.test(trimmed)) {
+            setError("Введите целое неотрицательное число");
+          } else {
+            setError(null);
+            onCommit(trimmed);
+          }
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.currentTarget.blur();
+          } else if (event.key === "Escape") {
+            setDraft(value);
+            setError(null);
+            event.currentTarget.blur();
+          }
+        }}
+      />
+      {error && <span className="error-text">{error}</span>}
+    </>
+  );
+}
+
+interface CommitTextareaProps {
+  value: string;
+  onCommit: (value: string) => void;
+  rows?: number;
+}
+
+function CommitTextarea({ value, onCommit, rows = 3 }: CommitTextareaProps) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value]);
+  return (
+    <textarea
+      rows={rows}
+      value={draft}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={() => {
+        if (draft !== value) {
+          onCommit(draft);
+        }
+      }}
+    />
+  );
+}
+
+interface CommitNumberInputProps {
+  value: number;
+  onCommit: (value: number) => void;
+  step?: number;
+}
+
+function CommitNumberInput({ value, onCommit, step = 1 }: CommitNumberInputProps) {
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => setDraft(String(value)), [value]);
+  return (
+    <input
+      type="number"
+      step={step}
+      value={draft}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={() => {
+        const parsed = Number(draft);
+        if (Number.isFinite(parsed) && parsed !== value) {
+          onCommit(parsed);
+        } else if (!Number.isFinite(parsed)) {
+          setDraft(String(value));
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.currentTarget.blur();
+        }
+      }}
+    />
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Inspector
+// ---------------------------------------------------------------------------
+
+interface InspectorProps {
+  book: QuestBook;
+  chapter: Chapter;
+  quest: Quest;
+  readOnly: boolean;
+  onChange: (nextBook: QuestBook) => void;
+}
+
+function Inspector({ book, chapter, quest, readOnly, onChange }: InspectorProps) {
+  const [taskKind, setTaskKind] = useState<BasicTaskKind>("item");
+  const [rewardKind, setRewardKind] = useState<BasicRewardKind>("item");
+  const [depQuery, setDepQuery] = useState("");
+  const [depChoice, setDepChoice] = useState("");
+
+  const update = (updater: (current: Quest) => Quest) =>
+    onChange(updateQuest(book, chapter.id, quest.id, updater));
+
+  const questsById = useMemo(() => {
+    const map = new Map<string, Quest>();
+    for (const chapterItem of book.chapters) {
+      for (const item of chapterItem.quests) {
+        map.set(item.id, item);
+      }
+    }
+    return map;
+  }, [book]);
+
+  const dependencyChoices = useMemo(() => {
+    const needle = depQuery.trim().toLowerCase();
+    return [...questsById.values()]
+      .filter((item) => item.id !== quest.id)
+      .map((item) => ({
+        quest: item,
+        title: questDisplayTitle(book, item),
+      }))
+      .filter(
+        (item) =>
+          needle.length === 0 ||
+          item.title.toLowerCase().includes(needle) ||
+          item.quest.id.toLowerCase().includes(needle),
+      )
+      .sort((a, b) => a.title.localeCompare(b.title, "ru"))
+      .slice(0, 80);
+  }, [questsById, quest.id, depQuery, book]);
+
+  const flags: Array<{ key: keyof Quest; label: string }> = [
+    { key: "optional", label: "Необязательный" },
+    { key: "invisible", label: "Скрытый" },
+    { key: "canRepeat", label: "Повторяемый" },
+    { key: "ignoreRewardBlocking", label: "Игнорировать блокировку наград" },
+    { key: "hideDependencyLines", label: "Скрыть линии зависимостей" },
+    { key: "hideDependentLines", label: "Скрыть линии зависимых" },
+    { key: "hideUntilDepsVisible", label: "Скрыт до видимости зависимостей" },
+    { key: "hideUntilDepsComplete", label: "Скрыт до выполнения зависимостей" },
+    { key: "hideTextUntilComplete", label: "Скрыть текст до выполнения" },
+    { key: "hideDetailsUntilStartable", label: "Скрыть детали до старта" },
+    { key: "requireSequentialTasks", label: "Последовательные задачи" },
+    { key: "hideLockIcon", label: "Скрыть значок замка" },
+    { key: "disableRecipeMod", label: "Отключить показ рецептов" },
+  ];
+
+  function toggleFlag(key: keyof Quest, checked: boolean) {
+    update((current) => ({ ...current, [key]: checked ? true : null }));
+  }
+
+  function handleAddTask() {
+    const used = collectUsedIds(book);
+    const id = generateHexId(used, `task-new:${quest.id}:${Date.now()}:${Math.random()}`);
+    const task = createTask(id, taskKind, book.profile);
+    update((current) => ({ ...current, tasks: [...current.tasks, task] }));
+  }
+
+  function handleRemoveTask(taskId: string) {
+    update((current) => ({
+      ...current,
+      tasks: current.tasks.filter((task) => task.id !== taskId),
+    }));
+  }
+
+  function handleAddReward() {
+    const used = collectUsedIds(book);
+    const id = generateHexId(used, `reward-new:${quest.id}:${Date.now()}:${Math.random()}`);
+    const reward = createReward(id, rewardKind, book.profile);
+    update((current) => ({ ...current, rewards: [...current.rewards, reward] }));
+  }
+
+  function handleRemoveReward(rewardId: string) {
+    update((current) => ({
+      ...current,
+      rewards: current.rewards.filter((reward) => reward.id !== rewardId),
+    }));
+  }
+
+  function handleAddDependency() {
+    if (!depChoice) {
+      return;
+    }
+    update((current) => addDependency(current, depChoice));
+    setDepChoice("");
+    setDepQuery("");
+  }
+
+  function handleRemoveDependency(index: number) {
+    update((current) => ({
+      ...current,
+      dependencies: current.dependencies.filter((_, depIndex) => depIndex !== index),
+    }));
+  }
+
+  const titleValue = textDisplay(quest.title, book);
+  const subtitleValue = textDisplay(quest.subtitle, book);
+  const descriptionValue = textDisplay(quest.description, book);
+
+  return (
+    <aside className="quest-inspector">
+      <div className="quest-inspector-header">
+        <div>
+          <h3>{questDisplayTitle(book, quest)}</h3>
+          <div className="mono muted">{quest.id}</div>
+        </div>
+        <span className="chip">Квест</span>
+      </div>
+      <fieldset className="quest-inspector-body" disabled={readOnly}>
+        <section className="quest-section">
+          <h4>Основное</h4>
+          <label className="quest-field">
+            Заголовок
+            <CommitInput
+              value={titleValue}
+              onCommit={(value) => update((current) => ({ ...current, title: inlineText(value, false) }))}
+            />
+          </label>
+          <label className="quest-field">
+            Подзаголовок
+            <CommitInput
+              value={subtitleValue}
+              onCommit={(value) => update((current) => ({ ...current, subtitle: inlineText(value, false) }))}
+            />
+          </label>
+          <label className="quest-field">
+            Описание
+            <CommitTextarea
+              value={descriptionValue}
+              onCommit={(value) => update((current) => ({ ...current, description: inlineText(value, true) }))}
+            />
+          </label>
+          <label className="quest-field">
+            Иконка (ID предмета)
+            <CommitInput
+              value={itemIdOf(quest.icon)}
+              placeholder="minecraft:book"
+              onCommit={(value) =>
+                update((current) => ({
+                  ...current,
+                  icon: setItemId(current.icon, value, book.profile),
+                }))
+              }
+            />
+          </label>
+        </section>
+
+        <section className="quest-section">
+          <h4>Координаты и размер</h4>
+          <div className="quest-field-row">
+            <label className="quest-field">
+              X
+              <CommitNumberInput
+                value={quest.x}
+                step={0.5}
+                onCommit={(value) => update((current) => ({ ...current, x: value }))}
+              />
+            </label>
+            <label className="quest-field">
+              Y
+              <CommitNumberInput
+                value={quest.y}
+                step={0.5}
+                onCommit={(value) => update((current) => ({ ...current, y: value }))}
+              />
+            </label>
+          </div>
+          <div className="quest-field-row">
+            <label className="quest-field">
+              Размер
+              <CommitNumberInput
+                value={quest.size ?? 1}
+                step={0.25}
+                onCommit={(value) => update((current) => ({ ...current, size: value }))}
+              />
+            </label>
+            <label className="quest-field">
+              Форма
+              <CommitInput
+                value={quest.shape ?? ""}
+                placeholder="square"
+                onCommit={(value) =>
+                  update((current) => ({ ...current, shape: value.trim() ? value : null }))
+                }
+              />
+            </label>
+          </div>
+        </section>
+
+        <section className="quest-section">
+          <h4>Флаги</h4>
+          <div className="quest-flags">
+            {flags.map((flag) => (
+              <label className="quest-flag" key={String(flag.key)}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(quest[flag.key])}
+                  onChange={(event) => toggleFlag(flag.key, event.target.checked)}
+                />
+                {flag.label}
+              </label>
+            ))}
+          </div>
+        </section>
+
+        <section className="quest-section">
+          <h4>Задачи ({quest.tasks.length})</h4>
+          {quest.tasks.map((task) => (
+            <TaskEditor
+              key={task.id}
+              book={book}
+              task={task}
+              onUpdate={(updater) => update((current) => updateTask(current, task.id, updater))}
+              onRemove={() => handleRemoveTask(task.id)}
+            />
+          ))}
+          <div className="quest-add-row">
+            <select
+              className="select-input"
+              value={taskKind}
+              onChange={(event) => setTaskKind(event.target.value as BasicTaskKind)}
+            >
+              {BASIC_TASK_KINDS.map((kind) => (
+                <option key={kind} value={kind}>
+                  {TASK_KIND_LABELS[kind] ?? kind}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="btn" onClick={handleAddTask}>
+              Добавить задачу
+            </button>
+          </div>
+        </section>
+
+        <section className="quest-section">
+          <h4>Награды ({quest.rewards.length})</h4>
+          {quest.rewards.map((reward) => (
+            <RewardEditor
+              key={reward.id}
+              book={book}
+              reward={reward}
+              onUpdate={(updater) => update((current) => updateReward(current, reward.id, updater))}
+              onRemove={() => handleRemoveReward(reward.id)}
+            />
+          ))}
+          <div className="quest-add-row">
+            <select
+              className="select-input"
+              value={rewardKind}
+              onChange={(event) => setRewardKind(event.target.value as BasicRewardKind)}
+            >
+              {BASIC_REWARD_KINDS.map((kind) => (
+                <option key={kind} value={kind}>
+                  {REWARD_KIND_LABELS[kind] ?? kind}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="btn" onClick={handleAddReward}>
+              Добавить награду
+            </button>
+          </div>
+        </section>
+
+        <section className="quest-section">
+          <h4>Зависимости ({quest.dependencies.length})</h4>
+          {quest.dependencies.length === 0 ? (
+            <div className="muted">Зависимостей нет.</div>
+          ) : (
+            quest.dependencies.map((dependency, index) => {
+              const target = dependency.target ? questsById.get(dependency.target) : undefined;
+              const label = target
+                ? questDisplayTitle(book, target)
+                : dependency.raw || "неизвестный квест";
+              return (
+                <div className="quest-dependency-row" key={`${dependency.raw}:${index}`}>
+                  <span className="wrap">
+                    {label}
+                    {dependency.target && (
+                      <span className="mono muted"> · {dependency.target}</span>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    onClick={() => handleRemoveDependency(index)}
+                    aria-label="Удалить зависимость"
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            })
+          )}
+          <label className="quest-field">
+            Поиск квеста
+            <input
+              type="search"
+              value={depQuery}
+              placeholder="Название или hex-ID…"
+              onChange={(event) => setDepQuery(event.target.value)}
+            />
+          </label>
+          <div className="quest-add-row">
+            <select
+              className="select-input"
+              value={depChoice}
+              onChange={(event) => setDepChoice(event.target.value)}
+            >
+              <option value="">Выберите квест</option>
+              {dependencyChoices.map((item) => (
+                <option key={item.quest.id} value={item.quest.id}>
+                  {item.title} · {item.quest.id}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="btn"
+              onClick={handleAddDependency}
+              disabled={!depChoice}
+            >
+              Добавить
+            </button>
+          </div>
+        </section>
+      </fieldset>
+    </aside>
+  );
+}
+
+interface TaskEditorProps {
+  book: QuestBook;
+  task: QuestTask;
+  onUpdate: (updater: (task: QuestTask) => QuestTask) => void;
+  onRemove: () => void;
+}
+
+function TaskEditor({ book, task, onUpdate, onRemove }: TaskEditorProps) {
+  const unknown = isUnknownTaskKind(task.kind);
+  const fields = task.item ?? defaultItemTaskFields(book.profile);
+  return (
+    <div className="quest-item-card">
+      <div className="quest-item-head">
+        <span className="quest-item-kind">{taskKindLabel(task.kind)}</span>
+        <span className="mono">{task.id}</span>
+        <button
+          type="button"
+          className="icon-button"
+          onClick={onRemove}
+          disabled={unknown}
+          aria-label="Удалить задачу"
+        >
+          ×
+        </button>
+      </div>
+      {unknown ? (
+        <pre className="quest-raw">{JSON.stringify(task.raw, null, 2)}</pre>
+      ) : (
+        <>
+          {task.kind === "item" && (
+            <div className="quest-field-row">
+              <label className="quest-field">
+                Предмет
+                <CommitInput
+                  value={itemIdOf(fields.item)}
+                  placeholder="minecraft:stone"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      item: {
+                        ...(current.item ?? defaultItemTaskFields(book.profile)),
+                        item: setItemId(current.item?.item ?? null, value, book.profile),
+                      },
+                    }))
+                  }
+                />
+              </label>
+              <label className="quest-field">
+                Количество
+                <CommitIntegerInput
+                  value={fields.count ?? ""}
+                  placeholder="1"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      item: {
+                        ...(current.item ?? defaultItemTaskFields(book.profile)),
+                        count: value,
+                      },
+                    }))
+                  }
+                />
+              </label>
+            </div>
+          )}
+          <label className="quest-flag">
+            <input
+              type="checkbox"
+              checked={Boolean(task.optionalTask)}
+              onChange={(event) =>
+                onUpdate((current) => ({
+                  ...current,
+                  optionalTask: event.target.checked ? true : null,
+                }))
+              }
+            />
+            Необязательная задача
+          </label>
+          {task.kind === "item" && (
+            <label className="quest-flag">
+              <input
+                type="checkbox"
+                checked={Boolean(fields.consumeItems)}
+                onChange={(event) =>
+                  onUpdate((current) => ({
+                    ...current,
+                    item: {
+                      ...(current.item ?? defaultItemTaskFields(book.profile)),
+                      consumeItems: event.target.checked ? true : null,
+                    },
+                  }))
+                }
+              />
+              Расходовать предметы
+            </label>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+interface RewardEditorProps {
+  book: QuestBook;
+  reward: QuestReward;
+  onUpdate: (updater: (reward: QuestReward) => QuestReward) => void;
+  onRemove: () => void;
+}
+
+function RewardEditor({ book, reward, onUpdate, onRemove }: RewardEditorProps) {
+  const unknown = isUnknownRewardKind(reward.kind);
+  return (
+    <div className="quest-item-card">
+      <div className="quest-item-head">
+        <span className="quest-item-kind">{rewardKindLabel(reward.kind)}</span>
+        <span className="mono">{reward.id}</span>
+        <button
+          type="button"
+          className="icon-button"
+          onClick={onRemove}
+          disabled={unknown}
+          aria-label="Удалить награду"
+        >
+          ×
+        </button>
+      </div>
+      {unknown ? (
+        <pre className="quest-raw">{JSON.stringify(reward.raw, null, 2)}</pre>
+      ) : (
+        <>
+          {reward.kind === "item" && (
+            <div className="quest-field-row">
+              <label className="quest-field">
+                Предмет
+                <CommitInput
+                  value={itemIdOf(reward.item)}
+                  placeholder="minecraft:diamond"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      item: setItemId(current.item, value, book.profile),
+                    }))
+                  }
+                />
+              </label>
+              <label className="quest-field">
+                Количество
+                <CommitIntegerInput
+                  value={reward.count ?? ""}
+                  placeholder="1"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      count: value,
+                    }))
+                  }
+                />
+              </label>
+            </div>
+          )}
+          {reward.kind === "xp" && (
+            <label className="quest-field">
+              Опыт
+              <CommitIntegerInput
+                value={reward.xp ?? ""}
+                placeholder="10"
+                onCommit={(value) =>
+                  onUpdate((current) => ({
+                    ...current,
+                    xp: value,
+                  }))
+                }
+              />
+            </label>
+          )}
+          {reward.kind === "command" && (
+            <label className="quest-field">
+              Команда
+              <CommitInput
+                value={reward.command ?? ""}
+                placeholder="/give {p} minecraft:diamond 1"
+                onCommit={(value) =>
+                  onUpdate((current) => ({
+                    ...current,
+                    command: value.trim() ? value : null,
+                  }))
+                }
+              />
+            </label>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Main tab
+// ---------------------------------------------------------------------------
+
+interface QuestsTabProps {
+  packPath: string;
+  indexPath: string | null;
+  onDirtyChange: (dirty: boolean) => void;
+}
+
+interface ChapterSearchHit {
+  chapter: Chapter;
+  title: string;
+  matchingQuests: Quest[];
+}
+
+interface ChapterGroupView {
+  id: string;
+  title: string;
+  chapters: ChapterSearchHit[];
+}
+
+export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps) {
+  const [loaded, setLoaded] = useState<LoadedQuestBook | null>(null);
+  const [bookPath, setBookPath] = useState(packPath);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [editor, dispatch] = useReducer(questEditorReducer, initialQuestEditorState);
+  const [selectedChapterId, setSelectedChapterId] = useState<string | null>(null);
+  const [selectedQuestIds, setSelectedQuestIds] = useState<string[]>([]);
+  const [focusedQuestId, setFocusedQuestId] = useState<string | null>(null);
+  const [flowNodes, setFlowNodes] = useState<QuestFlowNode[]>([]);
+  const [sidebarQuery, setSidebarQuery] = useState("");
+  const [issues, setIssues] = useState<QuestIssue[]>([]);
+  const [validated, setValidated] = useState(false);
+  const [validating, setValidating] = useState(false);
+  const [validationFilter, setValidationFilter] = useState<"all" | QuestSeverity>("all");
+  const [saving, setSaving] = useState(false);
+  const [saveDialog, setSaveDialog] = useState<QuestSavePreview | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [conflictError, setConflictError] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [lastSave, setLastSave] = useState<{
+    backupPath: string | null;
+    changedFiles: string[];
+  } | null>(null);
+  const [backupsOpen, setBackupsOpen] = useState(false);
+  const [backups, setBackups] = useState<QuestBackupInfo[]>([]);
+  const [backupsError, setBackupsError] = useState<string | null>(null);
+  const [backupsLoading, setBackupsLoading] = useState(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const initialPathRef = useRef<string | null>(null);
+  const flowRef = useRef<ReactFlowInstance<QuestFlowNode, Edge> | null>(null);
+
+  const book = editor.book;
+  const dirty = isQuestEditorDirty(editor);
+  const readOnly = loaded
+    ? loaded.metadata.readOnly || loaded.metadata.unsupported !== null
+    : false;
+
+  const resetSelection = useCallback((loadedBook: QuestBook) => {
+    const firstChapter = loadedBook.chapters[0]?.id ?? null;
+    setSelectedChapterId(firstChapter);
+    setSelectedQuestIds([]);
+    setFocusedQuestId(null);
+  }, []);
+
+  const loadBook = useCallback(
+    async (targetPath: string, confirmDirty: boolean) => {
+      if (
+        confirmDirty &&
+        dirty &&
+        !window.confirm(
+          "В книге квестов есть несохранённые изменения. Перечитать и потерять их?",
+        )
+      ) {
+        return;
+      }
+      setBookPath(targetPath);
+      setLoading(true);
+      setLoadError(null);
+      setStatusMessage(null);
+      try {
+        const result = await loadQuestBook(targetPath);
+        dispatch({ type: "load", book: result.book });
+        setLoaded(result);
+        resetSelection(result.book);
+        setIssues([]);
+        setValidated(false);
+        setValidationFilter("all");
+        setSaveDialog(null);
+        setConflictError(null);
+        setSaveError(null);
+        setLastSave(null);
+      } catch (caught) {
+        setLoaded(null);
+        setLoadError(describeError(caught));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [dirty, resetSelection],
+  );
+
+  useEffect(() => {
+    if (initialPathRef.current === packPath) {
+      return;
+    }
+    initialPathRef.current = packPath;
+    setBookPath(packPath);
+    void loadBook(packPath, false);
+  }, [packPath, loadBook]);
+
+  useEffect(() => {
+    onDirtyChange(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(
+    () => () => {
+      onDirtyChange(false);
+    },
+    [onDirtyChange],
+  );
+
+  useEffect(() => {
+    if (!dirty) {
+      return;
+    }
+    const handler = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [dirty]);
+
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey)) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const key = event.key.toLowerCase();
+      if (key === "z" && !event.shiftKey) {
+        event.preventDefault();
+        invalidateValidation();
+        dispatch({ type: "undo" });
+      } else if ((key === "z" && event.shiftKey) || key === "y") {
+        event.preventDefault();
+        invalidateValidation();
+        dispatch({ type: "redo" });
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
+
+  const chapter = useMemo(() => {
+    if (!book || !selectedChapterId) {
+      return null;
+    }
+    return book.chapters.find((item) => item.id === selectedChapterId) ?? null;
+  }, [book, selectedChapterId]);
+
+  useEffect(() => {
+    if (!book) {
+      return;
+    }
+    if (!selectedChapterId || !book.chapters.some((item) => item.id === selectedChapterId)) {
+      setSelectedChapterId(book.chapters[0]?.id ?? null);
+      setSelectedQuestIds([]);
+    }
+  }, [book, selectedChapterId]);
+
+  useEffect(() => {
+    if (!chapter) {
+      if (selectedQuestIds.length > 0) {
+        setSelectedQuestIds([]);
+      }
+      return;
+    }
+    const existing = new Set(chapter.quests.map((quest) => quest.id));
+    if (selectedQuestIds.some((id) => !existing.has(id))) {
+      setSelectedQuestIds((previous) => previous.filter((id) => existing.has(id)));
+    }
+  }, [chapter, selectedQuestIds]);
+
+  const selectedQuest = useMemo(() => {
+    if (!chapter || selectedQuestIds.length !== 1) {
+      return null;
+    }
+    return chapter.quests.find((quest) => quest.id === selectedQuestIds[0]) ?? null;
+  }, [chapter, selectedQuestIds]);
+
+  const sidebarGroups = useMemo<ChapterGroupView[]>(() => {
+    if (!book) {
+      return [];
+    }
+    const needle = sidebarQuery.trim().toLowerCase();
+    const groupKey = (chapterItem: Chapter) =>
+      (chapterItem.group.target ?? chapterItem.group.raw.trim()).toUpperCase();
+    const groupDefinitions = [
+      { id: "", title: "Без группы" },
+      ...book.chapterGroups.map((group) => ({
+        id: group.id.toUpperCase(),
+        title: textDisplay(group.title, book, group.id),
+      })),
+    ];
+    const chapterHits: ChapterSearchHit[] = [];
+    for (const chapterItem of book.chapters) {
+      const title = chapterDisplayTitle(book, chapterItem);
+      const matchingQuests = needle
+        ? chapterItem.quests.filter((quest) => {
+            if (
+              questDisplayTitle(book, quest).toLowerCase().includes(needle) ||
+              quest.id.toLowerCase().includes(needle)
+            ) {
+              return true;
+            }
+            const items = [
+              quest.icon,
+              ...quest.tasks.map((task) => task.item?.item ?? null),
+              ...quest.rewards.map((reward) => reward.item),
+            ];
+            return items.some((item) => itemIdOf(item).toLowerCase().includes(needle));
+          })
+        : [];
+      const chapterMatches =
+        needle.length === 0 ||
+        title.toLowerCase().includes(needle) ||
+        chapterItem.filename.toLowerCase().includes(needle) ||
+        chapterItem.id.toLowerCase().includes(needle) ||
+        matchingQuests.length > 0;
+      if (chapterMatches) {
+        chapterHits.push({ chapter: chapterItem, title, matchingQuests });
+      }
+    }
+    const groups: ChapterGroupView[] = [];
+    for (const definition of groupDefinitions) {
+      const chapters = chapterHits
+        .filter((hit) => groupKey(hit.chapter) === definition.id)
+        .sort(
+          (a, b) =>
+            a.chapter.orderIndex - b.chapter.orderIndex ||
+            a.title.localeCompare(b.title, "ru"),
+        );
+      if (chapters.length > 0) {
+        groups.push({ id: definition.id, title: definition.title, chapters });
+      }
+    }
+    const knownGroupIds = new Set(groupDefinitions.map((group) => group.id));
+    const unknownGroupIds = new Set(
+      chapterHits.map((hit) => groupKey(hit.chapter)).filter((id) => !knownGroupIds.has(id)),
+    );
+    for (const groupId of unknownGroupIds) {
+      const chapters = chapterHits.filter((hit) => groupKey(hit.chapter) === groupId);
+      if (chapters.length > 0) {
+        groups.push({ id: groupId, title: groupId || "Без группы", chapters });
+      }
+    }
+    return groups;
+  }, [book, sidebarQuery]);
+
+  const severityByQuest = useMemo(() => {
+    const map = new Map<string, QuestSeverity>();
+    const rank: Record<QuestSeverity, number> = { info: 0, warning: 1, error: 2 };
+    for (const issue of issues) {
+      if (!issue.questId) {
+        continue;
+      }
+      const previous = map.get(issue.questId);
+      if (!previous || rank[issue.severity] > rank[previous]) {
+        map.set(issue.questId, issue.severity);
+      }
+    }
+    return map;
+  }, [issues]);
+
+  const canvas = useMemo(() => {
+    if (!book || !chapter) {
+      return { nodes: [] as QuestFlowNode[], edges: [] as Edge[] };
+    }
+    const selectedSet = new Set(selectedQuestIds);
+    const chapterQuestIds = new Set(chapter.quests.map((quest) => quest.id));
+    const nodes: QuestFlowNode[] = [];
+    for (const quest of chapter.quests) {
+      const size = clamp(quest.size ?? chapter.defaultQuestSize ?? 1, 0.55, 2.4);
+      nodes.push({
+        id: quest.id,
+        type: "questNode",
+        position: { x: quest.x * CELL, y: quest.y * CELL },
+        data: {
+          title: questDisplayTitle(book, quest),
+          subtitle: itemIdOf(quest.icon) || quest.id.slice(-6),
+          severity: severityByQuest.get(quest.id) ?? null,
+          focused: focusedQuestId === quest.id,
+          isLink: false,
+        },
+        style: { width: Math.round(168 * size) },
+        selected: selectedSet.has(quest.id),
+        draggable: !readOnly,
+      });
+    }
+    const linkNodes: QuestFlowNode[] = [];
+    for (const link of chapter.questLinks) {
+      const linkNodeId = `link:${link.id}`;
+      linkNodes.push({
+        id: linkNodeId,
+        type: "questNode",
+        position: {
+          x: (rawNumber(link.raw, "x") ?? 0) * CELL,
+          y: (rawNumber(link.raw, "y") ?? 0) * CELL,
+        },
+        data: {
+          title: "Связь квеста",
+          subtitle: link.linkedQuest.raw,
+          severity: null,
+          focused: false,
+          isLink: true,
+        },
+        style: { width: 140 },
+        draggable: false,
+        selectable: false,
+      });
+    }
+    nodes.push(...linkNodes);
+
+    const edges: Edge[] = [];
+    const dependencyKeys = new Set<string>();
+    for (const quest of chapter.quests) {
+      for (const dependency of quest.dependencies) {
+        const target = dependency.target;
+        if (!target || !chapterQuestIds.has(target) || target === quest.id) {
+          continue;
+        }
+        const key = `${target}->${quest.id}`;
+        if (dependencyKeys.has(key)) {
+          continue;
+        }
+        dependencyKeys.add(key);
+        edges.push({
+          id: `dep:${key}`,
+          source: target,
+          target: quest.id,
+          type: "default",
+          style: { stroke: "#64748b", strokeWidth: 1.6 },
+          markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color: "#64748b" },
+        });
+      }
+    }
+    for (const link of chapter.questLinks) {
+      const target = link.linkedQuest.target;
+      if (!target || !chapterQuestIds.has(target)) {
+        continue;
+      }
+      edges.push({
+        id: `link-edge:${link.id}`,
+        source: `link:${link.id}`,
+        target,
+        type: "default",
+        style: { stroke: "#a78bfa", strokeWidth: 1.4, strokeDasharray: "6 4" },
+        markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color: "#a78bfa" },
+      });
+    }
+    return { nodes, edges };
+  }, [
+    book,
+    chapter,
+    selectedQuestIds,
+    focusedQuestId,
+    severityByQuest,
+    readOnly,
+  ]);
+
+  useEffect(() => {
+    setFlowNodes(canvas.nodes);
+  }, [canvas.nodes]);
+
+  useEffect(() => {
+    if (!focusedQuestId || !chapter?.quests.some((quest) => quest.id === focusedQuestId)) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const instance = flowRef.current;
+      if (!instance) {
+        return;
+      }
+      void instance.fitView({
+        nodes: [{ id: focusedQuestId }],
+        padding: 0.4,
+        duration: 250,
+        maxZoom: 1.4,
+      });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [focusedQuestId, selectedChapterId, chapter]);
+
+  const issueSeverityMap = severityByQuest;
+
+  function invalidateValidation() {
+    setIssues([]);
+    setValidated(false);
+  }
+
+  function commit(nextBook: QuestBook) {
+    if (readOnly) {
+      return;
+    }
+    invalidateValidation();
+    dispatch({ type: "commit", book: nextBook });
+  }
+
+  function handleSelectChapter(chapterId: string, questId?: string | null) {
+    setSelectedChapterId(chapterId);
+    if (questId) {
+      setSelectedQuestIds([questId]);
+      setFocusedQuestId(questId);
+    } else {
+      setSelectedQuestIds([]);
+      setFocusedQuestId(null);
+    }
+  }
+
+  function handleAddQuest() {
+    if (!book || !chapter) {
+      return;
+    }
+    const used = collectUsedIds(book);
+    const id = generateHexId(
+      used,
+      `quest-new:${chapter.id}:${Date.now()}:${Math.random()}`,
+    );
+    const maxX = chapter.quests.length
+      ? Math.max(...chapter.quests.map((quest) => quest.x))
+      : -1;
+    const minY = chapter.quests.length
+      ? Math.min(...chapter.quests.map((quest) => quest.y))
+      : 0;
+    const quest = createQuest(id, maxX + 1, minY);
+    commit(
+      updateChapter(book, chapter.id, (current) => ({
+        ...current,
+        quests: [...current.quests, quest],
+      })),
+    );
+    setSelectedQuestIds([id]);
+    setFocusedQuestId(id);
+  }
+
+  function handleDuplicateQuest() {
+    if (!book || !chapter || !selectedQuest) {
+      return;
+    }
+    const used = collectUsedIds(book);
+    const duplicated = duplicateQuest(book, selectedQuest, used);
+    const copy = duplicated.quest;
+    commit(
+      updateChapter(duplicated.book, chapter.id, (current) => ({
+        ...current,
+        quests: [...current.quests, copy],
+      })),
+    );
+    setSelectedQuestIds([copy.id]);
+    setFocusedQuestId(copy.id);
+  }
+
+  function handleDeleteQuests() {
+    if (!book || !chapter || selectedQuestIds.length === 0) {
+      return;
+    }
+    const removing = new Set(selectedQuestIds);
+    commit(
+      updateChapter(book, chapter.id, (current) => ({
+        ...current,
+        quests: current.quests.filter((quest) => !removing.has(quest.id)),
+      })),
+    );
+    setSelectedQuestIds([]);
+    setFocusedQuestId(null);
+  }
+
+  function handleLinkSelected() {
+    if (!book || !chapter || selectedQuestIds.length !== 2) {
+      return;
+    }
+    const [dependencyId, dependentId] = selectedQuestIds;
+    if (!chapter.quests.some((quest) => quest.id === dependencyId)) {
+      return;
+    }
+    commit(
+      updateQuest(book, chapter.id, dependentId, (quest) => addDependency(quest, dependencyId)),
+    );
+  }
+
+  function handleConnect(connection: Connection) {
+    if (!book || !chapter || readOnly) {
+      return;
+    }
+    const source = connection.source;
+    const target = connection.target;
+    if (!source || !target || source === target || source.startsWith("link:")) {
+      return;
+    }
+    if (!chapter.quests.some((quest) => quest.id === target)) {
+      return;
+    }
+    commit(updateQuest(book, chapter.id, target, (quest) => addDependency(quest, source)));
+  }
+
+  async function handleRunValidation() {
+    if (!book) {
+      return [];
+    }
+    setValidating(true);
+    try {
+      const result = await validateQuestBook(book, indexPath);
+      setIssues(result);
+      setValidated(true);
+      return result;
+    } catch (caught) {
+      setSaveError(describeError(caught));
+      return [];
+    } finally {
+      setValidating(false);
+    }
+  }
+
+  function handleIssueClick(issue: QuestIssue) {
+    if (!book) {
+      return;
+    }
+    setFocusedQuestId(issue.questId);
+    const targetChapter =
+      book.chapters.find(
+        (item) =>
+          (issue.chapterId !== null && item.id === issue.chapterId) ||
+          (issue.chapterFilename !== null && item.filename === issue.chapterFilename),
+      ) ?? null;
+    if (!targetChapter) {
+      return;
+    }
+    const hasQuest =
+      issue.questId !== null &&
+      targetChapter.quests.some((quest) => quest.id === issue.questId);
+    setSelectedChapterId(targetChapter.id);
+    setSelectedQuestIds(hasQuest && issue.questId ? [issue.questId] : []);
+  }
+
+  async function handleRequestSave() {
+    if (!book || !loaded || readOnly) {
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    setConflictError(null);
+    setStatusMessage(null);
+    try {
+      await handleRunValidation();
+      const preview = await previewQuestBookSave(
+        bookPath,
+        book,
+        loaded.metadata.fileSnapshots,
+      );
+      if (preview.conflicts.length > 0) {
+        setConflictError(preview.conflicts.join("\n"));
+        return;
+      }
+      setSaveDialog(preview);
+    } catch (caught) {
+      const message = describeError(caught);
+      if (message.includes("Конфликт") || message.includes("изменён")) {
+        setConflictError(message);
+      } else {
+        setSaveError(message);
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleConfirmSave() {
+    if (!book || !loaded) {
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const result = await saveQuestBook(bookPath, book, loaded.metadata.fileSnapshots);
+      dispatch({ type: "saved", book: result.reimported.book });
+      setLoaded(result.reimported);
+      setIssues(result.issues);
+      setValidated(true);
+      setSaveDialog(null);
+      setLastSave({
+        backupPath: result.backupPath,
+        changedFiles: result.changedFiles,
+      });
+      setStatusMessage(
+        result.changedFiles.length > 0
+          ? `Книга сохранена: файлов изменено ${result.changedFiles.length}.`
+          : "Изменений нет — файлы не записывались.",
+      );
+    } catch (caught) {
+      const message = describeError(caught);
+      setSaveDialog(null);
+      if (message.includes("Конфликт") || message.includes("изменён")) {
+        setConflictError(message);
+      } else {
+        setSaveError(message);
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleOpenBackups() {
+    setBackupsOpen(true);
+    setBackupsError(null);
+    setBackupsLoading(true);
+    try {
+      setBackups(await listQuestBackups(bookPath));
+    } catch (caught) {
+      setBackupsError(describeError(caught));
+    } finally {
+      setBackupsLoading(false);
+    }
+  }
+
+  async function handleRestoreBackup(backup: QuestBackupInfo) {
+    if (
+      !window.confirm(
+        `Восстановить книгу из бэкапа ${backup.id}? Текущие файлы книги будут заменены.`,
+      )
+    ) {
+      return;
+    }
+    setRestoringId(backup.id);
+    setBackupsError(null);
+    try {
+      const result = await restoreQuestBackup(bookPath, backup.id);
+      dispatch({ type: "load", book: result.book });
+      setLoaded(result);
+      resetSelection(result.book);
+      setIssues([]);
+      setValidated(false);
+      setBackupsOpen(false);
+      setLastSave(null);
+      setStatusMessage(`Книга восстановлена из бэкапа ${backup.id}.`);
+    } catch (caught) {
+      setBackupsError(describeError(caught));
+    } finally {
+      setRestoringId(null);
+    }
+  }
+
+  async function handleChooseBookFolder() {
+    try {
+      const selected = await pickPackDirectory();
+      if (selected) {
+        await loadBook(selected, true);
+      }
+    } catch (caught) {
+      setLoadError(describeError(caught));
+    }
+  }
+
+  const filteredIssues = useMemo(
+    () =>
+      validationFilter === "all"
+        ? issues
+        : issues.filter((issue) => issue.severity === validationFilter),
+    [issues, validationFilter],
+  );
+
+  if (!book || !loaded) {
+    return (
+      <div className="quests-tab">
+        <div className="quests-header">
+          <span className="quests-header-title">Книга квестов</span>
+          <span className="quest-reminder-chip">Перед сохранением закройте игру</span>
+        </div>
+        {loading ? (
+          <div className="empty-state">Загрузка книги квестов…</div>
+        ) : (
+          <div className="empty-panel">
+            <h3>Книга квестов не загружена</h3>
+            {loadError ? (
+              <p className="error-text">{loadError}</p>
+            ) : (
+              <p>
+                В выбранном инстансе не найдена книга FTB Quests
+                (<code>config/ftbquests/quests/</code>). Убедитесь, что в инстанс
+                установлен мод FTB Quests и открыта нужная сборка, либо выберите папку
+                книги вручную.
+              </p>
+            )}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => void loadBook(bookPath, false)}
+              >
+                Открыть книгу квестов
+              </button>
+              <button type="button" className="btn" onClick={() => void handleChooseBookFolder()}>
+                Выбрать папку книги…
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const unsupported = unsupportedMessage(loaded.metadata.unsupported);
+  const profileLabel = book.profile === "modern" ? "1.21.x (Modern)" : "1.20.x (Legacy)";
+  const expectedBackupPath = `${loaded.metadata.questsDir}/.fixpack-backups/<новый бэкап>`;
+  const canSave = !readOnly && !saving && !loading;
+
+  return (
+    <div className="quests-tab">
+      <div className="quests-header">
+        <span className="quests-header-title">Книга квестов</span>
+        <span className="quests-header-meta">
+          <span className="chip">{profileLabel}</span>
+          <span className="chip">
+            Глав: {book.chapters.length} · Квестов:{" "}
+            {book.chapters.reduce((sum, item) => sum + item.quests.length, 0)}
+          </span>
+          <span className="mono muted wrap">{bookPath}</span>
+        </span>
+        <span className="quest-reminder-chip">Перед сохранением закройте игру</span>
+        {dirty && <span className="quest-dirty-chip">Есть несохранённые изменения</span>}
+        {readOnly && <span className="chip chip-warning">Только чтение</span>}
+        <div className="quests-header-actions">
+          <button
+            type="button"
+            className="btn"
+            disabled={readOnly || editor.past.length === 0}
+            onClick={() => {
+              invalidateValidation();
+              dispatch({ type: "undo" });
+            }}
+          >
+            Отменить
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={readOnly || editor.future.length === 0}
+            onClick={() => {
+              invalidateValidation();
+              dispatch({ type: "redo" });
+            }}
+          >
+            Повторить
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={validating}
+            onClick={() => void handleRunValidation()}
+          >
+            {validating ? "Проверка…" : "Проверить"}
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={!canSave}
+            onClick={() => void handleRequestSave()}
+          >
+            {saving ? "Сохранение…" : "Сохранить"}
+          </button>
+          <button type="button" className="btn" onClick={() => void handleOpenBackups()}>
+            Бэкапы
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={loading}
+            onClick={() => void loadBook(bookPath, true)}
+          >
+            Перечитать книгу
+          </button>
+        </div>
+      </div>
+
+      {unsupported && (
+        <div className="quests-banner quest-readonly-banner">
+          Книга открыта только для чтения: {unsupported}
+        </div>
+      )}
+      {statusMessage && (
+        <div className="quests-banner quest-status-banner" role="status">
+          {statusMessage}
+        </div>
+      )}
+      {lastSave && (
+        <div className="quests-banner quest-status-banner">
+          Сохранено: {lastSave.changedFiles.length > 0 ? lastSave.changedFiles.join(", ") : "без изменений"}
+          {lastSave.backupPath ? ` · бэкап: ${lastSave.backupPath}` : ""}
+          <button
+            type="button"
+            className="icon-button"
+            onClick={() => setLastSave(null)}
+            aria-label="Скрыть"
+          >
+            ×
+          </button>
+        </div>
+      )}
+      {saveError && (
+        <div className="quests-banner quest-error-banner">
+          <span>{saveError}</span>
+          <button type="button" className="icon-button" onClick={() => setSaveError(null)}>
+            ×
+          </button>
+        </div>
+      )}
+
+      <div className="quests-layout">
+        <aside className="quests-sidebar">
+          <input
+            className="search-input"
+            type="search"
+            placeholder="Поиск по главам и квестам…"
+            value={sidebarQuery}
+            onChange={(event) => setSidebarQuery(event.target.value)}
+          />
+          {sidebarGroups.length === 0 ? (
+            <div className="quests-empty-hint">Ничего не найдено.</div>
+          ) : (
+            sidebarGroups.map((group) => (
+              <div className="quest-group" key={group.id || "__default"}>
+                <div className="quest-group-title">{group.title}</div>
+                {group.chapters.map((hit) => (
+                  <div key={hit.chapter.id}>
+                    <button
+                      type="button"
+                      className={`quest-chapter-btn ${
+                        hit.chapter.id === selectedChapterId ? "active" : ""
+                      }`}
+                      onClick={() => handleSelectChapter(hit.chapter.id)}
+                    >
+                      <span className="wrap">{hit.title}</span>
+                      <span className="quest-chapter-count">{hit.chapter.quests.length}</span>
+                    </button>
+                    {sidebarQuery.trim().length > 0 && hit.matchingQuests.length > 0 && (
+                      <div className="quest-chapter-quests">
+                        {hit.matchingQuests.slice(0, 12).map((memoryQuest) => (
+                          <button
+                            key={memoryQuest.id}
+                            type="button"
+                            className="quest-chapter-quest"
+                            onClick={() => handleSelectChapter(hit.chapter.id, memoryQuest.id)}
+                          >
+                            {questDisplayTitle(book, memoryQuest)}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ))
+          )}
+        </aside>
+
+        <section className="quest-center">
+          <div className="quest-canvas-toolbar">
+            <span className="quest-canvas-title">
+              {chapter ? chapterDisplayTitle(book, chapter) : "Глава не выбрана"}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              disabled={readOnly || !chapter}
+              onClick={handleAddQuest}
+            >
+              Добавить квест
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={readOnly || !selectedQuest}
+              onClick={handleDuplicateQuest}
+            >
+              Дублировать
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={readOnly || selectedQuestIds.length === 0}
+              onClick={handleDeleteQuests}
+            >
+              Удалить ({selectedQuestIds.length})
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={readOnly || selectedQuestIds.length !== 2}
+              title="Первый выбранный квест станет зависимостью второго"
+              onClick={handleLinkSelected}
+            >
+              Связать
+            </button>
+            <span className="graph-count">
+              {chapter ? `Квестов в главе: ${chapter.quests.length}` : ""}
+              {selectedQuestIds.length > 0 ? ` · выбрано: ${selectedQuestIds.length}` : ""}
+            </span>
+            <span className="quest-canvas-hint">
+              Зависимость: тяните от узла-зависимости к зависимому
+            </span>
+          </div>
+          {!chapter ? (
+            <div className="graph-empty">Выберите главу слева.</div>
+          ) : (
+            <div className="quest-canvas-wrap">
+              {chapter.quests.length === 0 && chapter.questLinks.length === 0 ? (
+                <div className="graph-empty">
+                  В главе пока нет квестов. Добавьте первый квест на панели сверху.
+                </div>
+              ) : (
+                <ReactFlow
+                  key={chapter.id}
+                  className="quest-flow"
+                  nodes={flowNodes}
+                  edges={canvas.edges}
+                  nodeTypes={nodeTypes}
+                  fitView
+                  fitViewOptions={{ padding: 0.2, maxZoom: 1 }}
+                  minZoom={0.05}
+                  maxZoom={2}
+                  nodesDraggable={!readOnly}
+                  nodesConnectable={!readOnly}
+                  elementsSelectable
+                  proOptions={{ hideAttribution: true }}
+                  onInit={(instance) => {
+                    flowRef.current = instance;
+                  }}
+                  onNodesChange={(changes) =>
+                    setFlowNodes((nodes) => applyNodeChanges(changes, nodes))
+                  }
+                  onSelectionChange={({ nodes }) => {
+                    const ids = nodes
+                      .map((node) => node.id)
+                      .filter((nodeId) => !nodeId.startsWith("link:"));
+                    setSelectedQuestIds((previous) =>
+                      previous.length === ids.length &&
+                      previous.every((id, index) => id === ids[index])
+                        ? previous
+                        : ids,
+                    );
+                  }}
+                  onNodeClick={(_, node) => {
+                    if (!node.id.startsWith("link:")) {
+                      return;
+                    }
+                    const linkId = node.id.slice("link:".length);
+                    const link = chapter.questLinks.find((item) => item.id === linkId);
+                    const targetId = link?.linkedQuest.target;
+                    if (!targetId) {
+                      return;
+                    }
+                    const targetChapter = book.chapters.find((item) =>
+                      item.quests.some((quest) => quest.id === targetId),
+                    );
+                    if (targetChapter) {
+                      handleSelectChapter(targetChapter.id, targetId);
+                    }
+                  }}
+                  onNodeDragStop={(_, __, draggedNodes) => {
+                    if (!book || readOnly) {
+                      return;
+                    }
+                    let next = book;
+                    let changed = false;
+                    for (const node of draggedNodes) {
+                      if (node.id.startsWith("link:")) {
+                        continue;
+                      }
+                      const quest = chapter.quests.find((item) => item.id === node.id);
+                      if (!quest) {
+                        continue;
+                      }
+                      const x = Math.round((node.position.x / CELL) * 100) / 100;
+                      const y = Math.round((node.position.y / CELL) * 100) / 100;
+                      if (quest.x === x && quest.y === y) {
+                        continue;
+                      }
+                      next = updateQuest(next, chapter.id, node.id, (current) => ({
+                        ...current,
+                        x,
+                        y,
+                      }));
+                      changed = true;
+                    }
+                    if (changed) {
+                      commit(next);
+                    }
+                  }}
+                  onConnect={handleConnect}
+                >
+                  <Background
+                    variant={BackgroundVariant.Dots}
+                    gap={24}
+                    size={1}
+                    color="#334155"
+                  />
+                  <Controls />
+                  <MiniMap
+                    pannable
+                    zoomable
+                    nodeColor={(node) => {
+                      if (node.id.startsWith("link:")) {
+                        return "#a78bfa";
+                      }
+                      const severity = (node.data as QuestNodeData | undefined)?.severity;
+                      if (severity === "error") return "#ef4444";
+                      if (severity === "warning") return "#f59e0b";
+                      return "#38bdf8";
+                    }}
+                  />
+                </ReactFlow>
+              )}
+            </div>
+          )}
+
+          <div className="quest-validation">
+            <div className="quest-validation-head">
+              <strong>Проверка книги</strong>
+              <div className="filter-group">
+                {(
+                  [
+                    ["all", "Все"],
+                    ["error", "Ошибки"],
+                    ["warning", "Предупреждения"],
+                    ["info", "Информация"],
+                  ] as Array<["all" | QuestSeverity, string]>
+                ).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    className={`filter-chip ${validationFilter === value ? "active" : ""}`}
+                    onClick={() => setValidationFilter(value)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <span className="graph-count">
+                {validated
+                  ? `Найдено: ${issues.length}`
+                  : "Нажмите «Проверить» или сохраните книгу"}
+              </span>
+            </div>
+            {issues.length > 0 && (
+              <div className="quest-validation-list">
+                {filteredIssues.map((issue, index) => (
+                  <button
+                    key={`${issue.kind}:${issue.questId ?? issue.chapterId ?? "x"}:${index}`}
+                    type="button"
+                    className={`quest-issue severity-${issue.severity}`}
+                    onClick={() => handleIssueClick(issue)}
+                  >
+                    <span className={`quest-severity-badge ${issue.severity}`}>
+                      {issue.severity === "error"
+                        ? "Ошибка"
+                        : issue.severity === "warning"
+                          ? "Предупреждение"
+                          : "Инфо"}
+                    </span>
+                    <span className="wrap">
+                      {issue.message}
+                      {issue.chapterFilename && (
+                        <span className="mono muted"> · {issue.chapterFilename}</span>
+                      )}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {selectedQuest && chapter ? (
+          <Inspector
+            book={book}
+            chapter={chapter}
+            quest={selectedQuest}
+            readOnly={readOnly}
+            onChange={commit}
+          />
+        ) : (
+          <aside className="quest-inspector">
+            <div className="quest-empty-hint">
+              {selectedQuestIds.length > 1
+                ? `Выбрано квестов: ${selectedQuestIds.length}. Для редактирования выберите один квест.`
+                : "Выберите квест на канвасе, чтобы открыть инспектор."}
+            </div>
+            <div className="quest-empty-hint">
+              {issueSeverityMap.size > 0
+                ? `Квестов с замечаниями: ${issueSeverityMap.size}`
+                : "Замечаний валидации нет (если книга ещё не проверялась — нажмите «Проверить»)."}
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {saveDialog && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-card" role="dialog" aria-modal="true">
+            <h3>Сохранение книги квестов</h3>
+            <div className="quest-reminder-chip">Перед сохранением закройте игру</div>
+            <p className="muted">
+              Будут записаны только изменённые/добавленные файлы. Перед записью будет
+              создана полная копия папки квестов.
+            </p>
+            <div className="quest-save-section">
+              <strong>Изменяемые файлы</strong>
+              {saveDialog.changedFiles.length === 0 ? (
+                <div className="muted">Нет</div>
+              ) : (
+                <ul className="modal-list">
+                  {saveDialog.changedFiles.map((file) => (
+                    <li key={file} className="mono">
+                      {file}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div className="quest-save-section">
+              <strong>Добавляемые файлы</strong>
+              {saveDialog.addedFiles.length === 0 ? (
+                <div className="muted">Нет</div>
+              ) : (
+                <ul className="modal-list">
+                  {saveDialog.addedFiles.map((file) => (
+                    <li key={file} className="mono">
+                      {file}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div className="quest-save-section">
+              <strong>Бэкап</strong>
+              <div className="mono wrap muted">{expectedBackupPath}</div>
+            </div>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={saving}
+                onClick={() => setSaveDialog(null)}
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={saving}
+                onClick={() => void handleConfirmSave()}
+              >
+                {saving ? "Сохранение…" : "Сохранить книгу"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {conflictError && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-card" role="dialog" aria-modal="true">
+            <h3>Конфликт изменений</h3>
+            <p className="error-text wrap">{conflictError}</p>
+            <p className="muted">
+              Файлы книги изменились вне FixPack после импорта. Запись отменена, чтобы не
+              перезаписать внешние правки. Перечитайте книгу с диска.
+            </p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setConflictError(null)}
+              >
+                Закрыть
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  setConflictError(null);
+                  void loadBook(bookPath, false);
+                }}
+              >
+                Перечитать книгу
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {backupsOpen && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-card" role="dialog" aria-modal="true">
+            <h3>Бэкапы книги квестов</h3>
+            {backupsLoading ? (
+              <div className="muted">Загрузка списка бэкапов…</div>
+            ) : backupsError ? (
+              <p className="error-text wrap">{backupsError}</p>
+            ) : backups.length === 0 ? (
+              <p className="muted">Бэкапов пока нет — они создаются перед сохранением.</p>
+            ) : (
+              <div className="quest-backup-list">
+                {backups.map((backup) => (
+                  <div className="quest-backup-item" key={backup.id}>
+                    <div>
+                      <div className="mono">{backup.id}</div>
+                      <div className="muted wrap">{backup.path}</div>
+                      <div className="muted">Файлов: {backup.filesCount}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={restoringId !== null}
+                      onClick={() => void handleRestoreBackup(backup)}
+                    >
+                      {restoringId === backup.id ? "Восстановление…" : "Восстановить"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={restoringId !== null}
+                onClick={() => setBackupsOpen(false)}
+              >
+                Закрыть
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
