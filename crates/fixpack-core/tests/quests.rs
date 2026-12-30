@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fixpack_core::domain::quest::{
-    Chapter, ChapterGroup, ChapterImage, GroupRef, HexId, ItemStackValue, Quest, QuestBookProfile,
-    QuestLink, QuestRef, QuestTaskKind, QuestText, RawCompound, RawTag,
+    Chapter, ChapterGroup, ChapterImage, GroupRef, HexId, ItemStackValue, LangEntry, LangValue,
+    Quest, QuestBookProfile, QuestLink, QuestRef, QuestTaskKind, QuestText, RawCompound, RawTag,
 };
 use fixpack_core::{
     list_quest_backups, load_quest_book, preview_quest_book_save, restore_quest_backup,
@@ -2238,6 +2238,264 @@ fn editing_lang_list_line_preserves_comments() {
         .unwrap();
     let line_pos = lang_text.find("\"Изменённая строка\"").unwrap();
     assert!(comment_pos < line_pos, "{lang_text}");
+}
+
+#[test]
+fn direct_translation_edit_add_and_delete_keys_roundtrip() {
+    let temp = tempfile::tempdir().unwrap();
+    let inst = make_instance(temp.path(), "LangDirectEdit", "1.21.1");
+    write_modern_121(&inst);
+    let dir = quests_dir(&inst);
+    write_file(&dir, "lang/en_us.snbt", LANG_COMMENTS_121);
+    let before_chapter = read_file(&dir, "chapters/modern.snbt");
+
+    let loaded = load_quest_book(&inst).unwrap();
+    let snapshots = loaded.metadata.file_snapshots.clone();
+
+    // No-op: без правок файл не меняется байт-в-байт.
+    let preview = preview_quest_book_save(&inst, &loaded.book, &snapshots).unwrap();
+    assert!(preview.changed_files.is_empty(), "{preview:?}");
+    assert!(preview.conflicts.is_empty(), "{preview:?}");
+    let noop = save_quest_book(&inst, &loaded.book, &snapshots).unwrap();
+    assert!(noop.changed_files.is_empty(), "{noop:?}");
+    assert_eq!(read_file(&dir, "lang/en_us.snbt"), LANG_COMMENTS_121);
+
+    // Прямая правка строкового и списочного значений в translations.
+    let mut book = loaded.book.clone();
+    {
+        let lang = &mut book.translations[0];
+        let title = lang
+            .entries
+            .iter_mut()
+            .find_map(|entry| match entry {
+                LangEntry::Field { key, value } if key == "quest.3000000000000002.title" => {
+                    Some(value)
+                }
+                _ => None,
+            })
+            .expect("title lang entry");
+        *title = LangValue::String("Edited Direct".to_string());
+        let desc = lang
+            .entries
+            .iter_mut()
+            .find_map(|entry| match entry {
+                LangEntry::Field { key, value } if key == "quest.3000000000000002.quest_desc" => {
+                    Some(value)
+                }
+                _ => None,
+            })
+            .expect("desc lang entry");
+        *desc = LangValue::List(vec![
+            "Direct changed".to_string(),
+            "Modern line 2".to_string(),
+        ]);
+        // Новый произвольный ключ (unknown-ключ сохраняется как есть).
+        lang.entries.push(LangEntry::Field {
+            key: "custom.extra.key".to_string(),
+            value: LangValue::String("Custom value".to_string()),
+        });
+    }
+    let preview = preview_quest_book_save(&inst, &book, &snapshots).unwrap();
+    assert_eq!(preview.changed_files, vec!["lang/en_us.snbt"]);
+    assert!(preview.conflicts.is_empty(), "{preview:?}");
+    let saved = save_quest_book(&inst, &book, &snapshots).unwrap();
+    assert_eq!(saved.changed_files, vec!["lang/en_us.snbt"]);
+    assert_eq!(read_file(&dir, "chapters/modern.snbt"), before_chapter);
+    let text = read_file(&dir, "lang/en_us.snbt");
+    assert!(text.contains("Edited Direct"), "{text}");
+    assert!(text.contains("Direct changed"), "{text}");
+    assert!(text.contains("Modern line 2"), "{text}");
+    assert!(
+        text.contains("// комментарий внутри списка строк"),
+        "{text}"
+    );
+    assert!(text.contains("custom.extra.key"), "{text}");
+    assert!(text.contains("\"Custom value\""), "{text}");
+    assert!(text.contains("unknown.lang.key"), "{text}");
+    assert!(
+        text.find("// комментарий внутри списка строк").unwrap()
+            < text.find("\"Direct changed\"").unwrap(),
+        "{text}"
+    );
+    assert_eq!(
+        saved.reimported.book.translations[0].get_string("quest.3000000000000002.title"),
+        Some("Edited Direct")
+    );
+    assert_eq!(
+        saved.reimported.book.translations[0].get_string("custom.extra.key"),
+        Some("Custom value")
+    );
+    assert_eq!(
+        saved.reimported.book.translations[0].get_list("quest.3000000000000002.quest_desc"),
+        Some(&["Direct changed".to_string(), "Modern line 2".to_string()][..])
+    );
+
+    // Удаление ключей: произвольного, обычного и списочного (с raw-списком).
+    let mut snapshots = saved.reimported.metadata.file_snapshots.clone();
+    let mut removed = saved.reimported.book.clone();
+    {
+        let lang = &mut removed.translations[0];
+        lang.entries.retain(|entry| match entry {
+            LangEntry::Field { key, .. } => {
+                key != "custom.extra.key"
+                    && key != "quest.3000000000000002.quest_subtitle"
+                    && key != "quest.3000000000000002.quest_desc"
+            }
+            LangEntry::Comment(_) => true,
+        });
+        lang.raw_lists
+            .retain(|list| list.key != "quest.3000000000000002.quest_desc");
+    }
+    let preview = preview_quest_book_save(&inst, &removed, &snapshots).unwrap();
+    assert_eq!(preview.changed_files, vec!["lang/en_us.snbt"]);
+    let saved = save_quest_book(&inst, &removed, &snapshots).unwrap();
+    assert_eq!(saved.changed_files, vec!["lang/en_us.snbt"]);
+    let text = read_file(&dir, "lang/en_us.snbt");
+    assert!(!text.contains("custom.extra.key"), "{text}");
+    assert!(
+        !text.contains("quest.3000000000000002.quest_subtitle"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("quest.3000000000000002.quest_desc"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("// комментарий внутри списка строк"),
+        "{text}"
+    );
+    assert!(text.contains("Edited Direct"), "{text}");
+    assert!(text.contains("unknown.lang.key"), "{text}");
+    assert!(text.contains("// заголовок языка"), "{text}");
+    let reimported = &saved.reimported.book.translations[0];
+    assert!(reimported.get("custom.extra.key").is_none());
+    assert!(reimported
+        .get("quest.3000000000000002.quest_subtitle")
+        .is_none());
+    assert!(reimported
+        .get("quest.3000000000000002.quest_desc")
+        .is_none());
+    assert_eq!(
+        reimported.get_string("quest.3000000000000002.title"),
+        Some("Edited Direct")
+    );
+    assert!(reimported
+        .raw_lists
+        .iter()
+        .all(|list| { list.key != "quest.3000000000000002.quest_desc" }));
+    snapshots = saved.reimported.metadata.file_snapshots;
+    let noop = preview_quest_book_save(&inst, &saved.reimported.book, &snapshots).unwrap();
+    assert!(noop.changed_files.is_empty(), "{noop:?}");
+    assert!(noop.conflicts.is_empty(), "{noop:?}");
+}
+
+const LANG_LIST_RESIZE_121: &str = r#"{
+	"chapter.2000000000000002.title": "Modern Chapter"
+	"quest.3000000000000002.title": "Modern Quest"
+	"quest.3000000000000002.quest_subtitle": "Modern Sub"
+	"quest.3000000000000002.quest_desc": [
+		// перед первой
+		"Line 1"
+		// между первой и второй
+		"Line 2"
+		// после второй
+	]
+}
+"#;
+
+#[test]
+fn translation_list_resize_2_to_3_and_3_to_1_preserves_comments() {
+    let temp = tempfile::tempdir().unwrap();
+    let inst = make_instance(temp.path(), "LangListResize", "1.21.1");
+    write_modern_121(&inst);
+    let dir = quests_dir(&inst);
+    write_file(&dir, "lang/en_us.snbt", LANG_LIST_RESIZE_121);
+    let loaded = load_quest_book(&inst).unwrap();
+    assert_eq!(
+        loaded.book.translations[0].get_list("quest.3000000000000002.quest_desc"),
+        Some(&["Line 1".to_string(), "Line 2".to_string()][..])
+    );
+
+    // 2 -> 3 строки: новая строка дописывается в конец, комментарии на месте.
+    let mut book = loaded.book.clone();
+    let desc = book.translations[0]
+        .entries
+        .iter_mut()
+        .find_map(|entry| match entry {
+            LangEntry::Field { key, value } if key == "quest.3000000000000002.quest_desc" => {
+                Some(value)
+            }
+            _ => None,
+        })
+        .expect("quest_desc entry");
+    *desc = LangValue::List(vec![
+        "Line 1".to_string(),
+        "Line 2".to_string(),
+        "Line 3".to_string(),
+    ]);
+    let saved = save_quest_book(&inst, &book, &loaded.metadata.file_snapshots).unwrap();
+    assert_eq!(saved.changed_files, vec!["lang/en_us.snbt"]);
+    let text = read_file(&dir, "lang/en_us.snbt");
+    for comment in [
+        "// перед первой",
+        "// между первой и второй",
+        "// после второй",
+    ] {
+        assert!(text.contains(comment), "{text}");
+    }
+    let c1 = text.find("// перед первой").unwrap();
+    let l1 = text.find("\"Line 1\"").unwrap();
+    let c2 = text.find("// между первой и второй").unwrap();
+    let l2 = text.find("\"Line 2\"").unwrap();
+    let c3 = text.find("// после второй").unwrap();
+    let l3 = text.find("\"Line 3\"").unwrap();
+    assert!(
+        c1 < l1 && l1 < c2 && c2 < l2 && l2 < c3 && c3 < l3,
+        "{text}"
+    );
+    assert_eq!(
+        saved.reimported.book.translations[0].get_list("quest.3000000000000002.quest_desc"),
+        Some(
+            &[
+                "Line 1".to_string(),
+                "Line 2".to_string(),
+                "Line 3".to_string()
+            ][..]
+        )
+    );
+
+    // 3 -> 1 строка: лишние строки пропадают, комментарии остаются.
+    let mut shortened = saved.reimported.book.clone();
+    let desc = shortened.translations[0]
+        .entries
+        .iter_mut()
+        .find_map(|entry| match entry {
+            LangEntry::Field { key, value } if key == "quest.3000000000000002.quest_desc" => {
+                Some(value)
+            }
+            _ => None,
+        })
+        .expect("quest_desc entry");
+    *desc = LangValue::List(vec!["Only line".to_string()]);
+    let saved =
+        save_quest_book(&inst, &shortened, &saved.reimported.metadata.file_snapshots).unwrap();
+    assert_eq!(saved.changed_files, vec!["lang/en_us.snbt"]);
+    let text = read_file(&dir, "lang/en_us.snbt");
+    assert!(text.contains("\"Only line\""), "{text}");
+    assert!(!text.contains("Line 1"), "{text}");
+    assert!(!text.contains("Line 2"), "{text}");
+    assert!(!text.contains("Line 3"), "{text}");
+    for comment in [
+        "// перед первой",
+        "// между первой и второй",
+        "// после второй",
+    ] {
+        assert!(text.contains(comment), "{text}");
+    }
+    assert_eq!(
+        saved.reimported.book.translations[0].get_list("quest.3000000000000002.quest_desc"),
+        Some(&["Only line".to_string()][..])
+    );
 }
 
 #[test]

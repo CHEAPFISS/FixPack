@@ -33,6 +33,7 @@ import {
   addDependency,
   chapterDisplayTitle,
   chapterFilenameFor,
+  collectInlineLangKeys,
   collectUsedIds,
   createChapter,
   createChapterGroup,
@@ -71,6 +72,8 @@ import {
 import type {
   Chapter,
   ChapterImage,
+  LangFile,
+  LangValue,
   LoadedQuestBook,
   Quest,
   QuestBackupInfo,
@@ -1486,6 +1489,276 @@ interface ChapterGroupView {
   chapters: ChapterSearchHit[];
 }
 
+interface TranslationsModalProps {
+  book: QuestBook;
+  readOnly: boolean;
+  onChange: (nextBook: QuestBook) => void;
+  onClose: () => void;
+}
+
+function TranslationsModal({
+  book,
+  readOnly,
+  onChange,
+  onClose,
+}: TranslationsModalProps) {
+  const locales = book.translations.map((file) => file.locale);
+  const [localeChoice, setLocaleChoice] = useState(locales[0] ?? "");
+  const [query, setQuery] = useState("");
+  const [newKey, setNewKey] = useState("");
+  const [newValue, setNewValue] = useState("");
+  const [newKeyError, setNewKeyError] = useState<string | null>(null);
+  const activeLocale = locales.includes(localeChoice)
+    ? localeChoice
+    : (locales[0] ?? "");
+  const file =
+    book.translations.find((item) => item.locale === activeLocale) ?? null;
+  const inlineKeys = collectInlineLangKeys(book);
+  const allFields = (file?.entries ?? []).flatMap((entry, index) =>
+    "field" in entry ? [{ entry, index }] : [],
+  );
+  const needle = query.trim().toLowerCase();
+  const visibleFields = allFields.filter(({ entry }) => {
+    if (needle.length === 0) {
+      return true;
+    }
+    const value = entry.field.value;
+    const text = "string" in value ? value.string : value.list.join("\n");
+    return (
+      entry.field.key.toLowerCase().includes(needle) ||
+      text.toLowerCase().includes(needle)
+    );
+  });
+
+  function updateFile(updater: (current: LangFile) => LangFile) {
+    if (!file) {
+      return;
+    }
+    onChange({
+      ...book,
+      translations: book.translations.map((item) =>
+        item.locale === activeLocale ? updater(item) : item,
+      ),
+    });
+  }
+
+  function updateValue(entryIndex: number, value: LangValue) {
+    updateFile((current) => ({
+      ...current,
+      entries: current.entries.map((entry, index) =>
+        index === entryIndex && "field" in entry
+          ? { field: { key: entry.field.key, value } }
+          : entry,
+      ),
+    }));
+  }
+
+  function handleAddKey() {
+    if (!file || readOnly) {
+      return;
+    }
+    const key = newKey.trim();
+    if (key.length === 0) {
+      setNewKeyError("Введите ключ");
+      return;
+    }
+    const duplicate = file.entries.some(
+      (entry) => "field" in entry && entry.field.key === key,
+    );
+    if (duplicate) {
+      setNewKeyError("Ключ уже есть в этой локали");
+      return;
+    }
+    setNewKeyError(null);
+    updateFile((current) => ({
+      ...current,
+      entries: [
+        ...current.entries,
+        { field: { key, value: { string: newValue } } },
+      ],
+    }));
+    setNewKey("");
+    setNewValue("");
+  }
+
+  function handleDeleteKey(entryIndex: number, key: string) {
+    if (!file || readOnly) {
+      return;
+    }
+    const objectHint = inlineKeys.has(key)
+      ? " Ключ используется объектом с inline-текстом и будет пересоздан при сохранении. Удалите inline-текст объекта или отмените."
+      : /^(quest|chapter|chapter_group)\./.test(key)
+        ? " Ключ относится к объекту книги — объект останется без перевода."
+        : "";
+    if (
+      !window.confirm(
+        `Удалить ключ «${key}» из локали ${activeLocale}?${objectHint}`,
+      )
+    ) {
+      return;
+    }
+    updateFile((current) => {
+      const updated: LangFile = {
+        ...current,
+        entries: current.entries.filter((_, index) => index !== entryIndex),
+      };
+      if (current.rawLists) {
+        updated.rawLists = current.rawLists.filter((list) => list.key !== key);
+      }
+      return updated;
+    });
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation">
+      <div
+        className="modal-card quest-translations-modal"
+        role="dialog"
+        aria-modal="true"
+      >
+        <h3>Переводы</h3>
+        {!file || locales.length === 0 ? (
+          <p className="muted">В книге нет файлов локализации.</p>
+        ) : (
+          <>
+            <div className="quest-lang-toolbar">
+              <select
+                className="select-input"
+                aria-label="Локаль"
+                value={activeLocale}
+                onChange={(event) => {
+                  setLocaleChoice(event.target.value);
+                  setNewKeyError(null);
+                }}
+              >
+                {book.translations.map((item) => (
+                  <option key={item.locale} value={item.locale}>
+                    {item.locale}
+                  </option>
+                ))}
+              </select>
+              <input
+                className="search-input"
+                type="search"
+                placeholder="Поиск по ключу и значению…"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+              <span className="graph-count">
+                Ключей: {visibleFields.length} из {allFields.length}
+              </span>
+            </div>
+
+            {allFields.length === 0 ? (
+              <p className="muted">В этой локали нет ключей.</p>
+            ) : visibleFields.length === 0 ? (
+              <p className="muted">По запросу ничего не найдено.</p>
+            ) : (
+              <div className="quest-lang-list">
+                {visibleFields.map(({ entry, index }) => {
+                  const key = entry.field.key;
+                  const value = entry.field.value;
+                  const inlineOverridden = inlineKeys.has(key);
+                  return (
+                    <div className="quest-lang-row" key={`${activeLocale}:${index}`}>
+                      <div className="quest-lang-head">
+                        <span className="mono quest-lang-key">{key}</span>
+                        {inlineOverridden && (
+                          <span
+                            className="quest-inline-badge"
+                            title="Объект содержит inline-текст: при сохранении это значение перезапишет перевод, а удалённый ключ будет создан заново"
+                          >
+                            текст объекта перезапишет этот ключ при сохранении
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="icon-button quest-icon-small"
+                          title="Удалить ключ"
+                          aria-label={`Удалить ключ ${key}`}
+                          disabled={readOnly}
+                          onClick={() => handleDeleteKey(index, key)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                      <fieldset className="quest-lang-editor" disabled={readOnly}>
+                        {"string" in value ? (
+                          <CommitInput
+                            value={value.string}
+                            onCommit={(next) =>
+                              updateValue(index, { string: next })
+                            }
+                          />
+                        ) : (
+                          <CommitTextarea
+                            rows={Math.min(6, Math.max(2, value.list.length))}
+                            value={value.list.join("\n")}
+                            onCommit={(next) =>
+                              updateValue(index, { list: next.split("\n") })
+                            }
+                          />
+                        )}
+                      </fieldset>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <fieldset className="quest-lang-add" disabled={readOnly}>
+              <strong>Новый ключ</strong>
+              <div className="quest-lang-add-row">
+                <label className="quest-field">
+                  Ключ
+                  <input
+                    type="text"
+                    className="mono"
+                    value={newKey}
+                    placeholder="например, quest.0000000000000001.title"
+                    onChange={(event) => {
+                      setNewKey(event.target.value);
+                      if (newKeyError) {
+                        setNewKeyError(null);
+                      }
+                    }}
+                  />
+                </label>
+                <label className="quest-field">
+                  Значение
+                  <input
+                    type="text"
+                    value={newValue}
+                    onChange={(event) => setNewValue(event.target.value)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={newKey.trim().length === 0}
+                  onClick={handleAddKey}
+                >
+                  Добавить
+                </button>
+              </div>
+              {newKeyError && <span className="error-text">{newKeyError}</span>}
+              <div className="muted quest-chapter-hint">
+                Произвольный ключ допустим; дубли в этой локали отклоняются.
+                Значения-списки редактируются построчно.
+              </div>
+            </fieldset>
+          </>
+        )}
+        <div className="modal-actions">
+          <button type="button" className="btn" onClick={onClose}>
+            Закрыть
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps) {
   const [loaded, setLoaded] = useState<LoadedQuestBook | null>(null);
   const [bookPath, setBookPath] = useState(packPath);
@@ -1516,6 +1789,7 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
   const [backupsError, setBackupsError] = useState<string | null>(null);
   const [backupsLoading, setBackupsLoading] = useState(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [translationsOpen, setTranslationsOpen] = useState(false);
   const initialPathRef = useRef<string | null>(null);
   const flowRef = useRef<ReactFlowInstance<QuestFlowNode, Edge> | null>(null);
 
@@ -1559,6 +1833,7 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
         setConflictError(null);
         setSaveError(null);
         setLastSave(null);
+        setTranslationsOpen(false);
       } catch (caught) {
         setLoaded(null);
         setLoadError(describeError(caught));
@@ -2335,6 +2610,11 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
             {book.chapters.reduce((sum, item) => sum + item.quests.length, 0)}
           </span>
           <span className="mono muted wrap">{bookPath}</span>
+          {book.translations.length === 0 && (
+            <span className="muted quest-legacy-hint">
+              Тексты этой книги хранятся в объектах
+            </span>
+          )}
         </span>
         <span className="quest-reminder-chip">Перед сохранением закройте игру</span>
         {dirty && <span className="quest-dirty-chip">Есть несохранённые изменения</span>}
@@ -2370,6 +2650,16 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
           >
             {validating ? "Проверка…" : "Проверить"}
           </button>
+          {book.translations.length > 0 && (
+            <button
+              type="button"
+              className="btn"
+              disabled={readOnly}
+              onClick={() => setTranslationsOpen(true)}
+            >
+              Переводы…
+            </button>
+          )}
           <button
             type="button"
             className="btn primary"
@@ -2896,6 +3186,15 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
             </div>
           </div>
         </div>
+      )}
+
+      {translationsOpen && (
+        <TranslationsModal
+          book={book}
+          readOnly={readOnly}
+          onChange={commit}
+          onClose={() => setTranslationsOpen(false)}
+        />
       )}
 
       {backupsOpen && (

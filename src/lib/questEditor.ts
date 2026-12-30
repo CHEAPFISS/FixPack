@@ -157,6 +157,44 @@ export function collectUsedIds(book: QuestBook): Set<string> {
 }
 
 /**
+ * Language keys that the core's `effective_translations` rewrites (or removes)
+ * on save because the owning object still stores an inline text: editing or
+ * deleting such keys in the translations modal is overridden when saving.
+ * Mirrors `QuestTextField::lang_key` / chapter/group keys (uppercase hex).
+ */
+export function collectInlineLangKeys(book: QuestBook): Set<string> {
+  const keys = new Set<string>();
+  const canonical = (id: string) => id.toUpperCase();
+  for (const group of book.chapterGroups) {
+    if (group.title && "inline" in group.title) {
+      keys.add(`chapter_group.${canonical(group.id)}.title`);
+    }
+  }
+  for (const chapter of book.chapters) {
+    const chapterId = canonical(chapter.id);
+    if (chapter.title && "inline" in chapter.title) {
+      keys.add(`chapter.${chapterId}.title`);
+    }
+    if (chapter.subtitle && "inline" in chapter.subtitle) {
+      keys.add(`chapter.${chapterId}.chapter_subtitle`);
+    }
+    for (const quest of chapter.quests) {
+      const questId = canonical(quest.id);
+      if (quest.title && "inline" in quest.title) {
+        keys.add(`quest.${questId}.title`);
+      }
+      if (quest.subtitle && "inline" in quest.subtitle) {
+        keys.add(`quest.${questId}.quest_subtitle`);
+      }
+      if (quest.description && "inline" in quest.description) {
+        keys.add(`quest.${questId}.quest_desc`);
+      }
+    }
+  }
+  return keys;
+}
+
+/**
  * Deterministic FNV-1a id generator matching the domain rule: uppercase 16-hex
  * `%016X`, positive long (top bit unset), reserved 0/1 skipped, collisions avoided.
  */
