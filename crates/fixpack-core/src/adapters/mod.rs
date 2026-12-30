@@ -1,6 +1,7 @@
 //! Adapters that read external files and formats into domain types. Each module
 //! has its own error enum; `application` maps them to user-facing errors.
 
+pub mod client_config;
 pub mod fabric;
 pub mod fingerprint;
 pub mod index;

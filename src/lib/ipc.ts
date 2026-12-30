@@ -8,6 +8,7 @@ import type {
   LoadedQuestBook,
   McpServerStatus,
   PackAnalysis,
+  PerformanceReport,
   QuestBackupInfo,
   QuestBook,
   QuestIssue,
@@ -46,6 +47,11 @@ export function analyzePack(
     path,
     indexPath: indexPath ?? null,
   });
+}
+
+/** Runs the static performance analysis for a pack directory (read-only). */
+export function analyzeFps(packPath: string): Promise<PerformanceReport> {
+  return invoke<PerformanceReport>("analyze_fps", { instancePath: packPath });
 }
 
 /**

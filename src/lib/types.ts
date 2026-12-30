@@ -653,3 +653,50 @@ export interface QuestIssue {
   chapterId: HexId | null;
   chapterFilename: string | null;
 }
+
+
+// ---------------------------------------------------------------------------
+// Static performance analysis (mirrors `domain::performance`)
+// ---------------------------------------------------------------------------
+
+export type PerformancePriority = "high" | "medium" | "low";
+
+export type PerformanceCategory = "rendering" | "mods" | "config" | "shaders";
+
+export interface ClientConfigSnapshot {
+  renderDistance: number | null;
+  simulationDistance: number | null;
+  graphics: string | null;
+  particles: string | null;
+  entityShadows: boolean | null;
+  vsync: boolean | null;
+  maxFps: number | null;
+  mipmapLevels: number | null;
+  biomeBlendRadius: number | null;
+  clouds: string | null;
+  ambientOcclusion: number | null;
+  shaderPacks: string[];
+}
+
+export interface PerformanceRule {
+  id: string;
+  category: PerformanceCategory;
+  priority: PerformancePriority;
+  title: string;
+}
+
+export interface PerformanceFinding {
+  ruleId: string;
+  category: PerformanceCategory;
+  priority: PerformancePriority;
+  message: string;
+  currentValue: string | null;
+  suggestedValue: string | null;
+  modIds: string[];
+}
+
+export interface PerformanceReport {
+  config: ClientConfigSnapshot;
+  findings: PerformanceFinding[];
+  configWarnings?: string[];
+}

@@ -2,10 +2,11 @@
 //! `fixpack-index.json`, apply stored AI/user decisions and save new ones.
 //! Orchestration only; rules live in `domain`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use crate::adapters::client_config;
 use crate::adapters::index::{self, IndexLoadError};
 use crate::adapters::pack::{self, PackLoadError};
 use crate::adapters::quest_book as quest_book_adapter;
@@ -20,6 +21,7 @@ use crate::domain::overlap_review::{
     rule_candidate_id, OverlapReview, ReviewEntry, ReviewVerdict, SuggestedPair,
 };
 use crate::domain::pack::PackInfo;
+use crate::domain::performance::{analyze_performance, ClientConfigSnapshot, PerformanceReport};
 use crate::domain::quest::validate::{validate_book, QuestIssue, QuestIssueKind, QuestSeverity};
 use crate::domain::quest::QuestBook;
 
@@ -139,6 +141,86 @@ pub fn load_and_analyze_with_options(
         }
     }
     Ok(analysis)
+}
+
+/// Static FPS/performance analysis (PLAN §6.1): loads the pack, reads the
+/// client config snapshot and applies the pure domain rules. Missing or broken
+/// client configs never fail the scenario: an unreadable config degrades to an
+/// empty snapshot with a warning in `PerformanceReport::config_warnings`.
+pub fn analyze_fps(instance_path: &Path) -> Result<PerformanceReport, ImportError> {
+    analyze_fps_with_options(instance_path, LoadOptions::default())
+}
+
+/// Same as [`analyze_fps`] with explicit load options (for example, an app
+/// cache directory for parsed jar metadata).
+pub fn analyze_fps_with_options(
+    instance_path: &Path,
+    options: LoadOptions<'_>,
+) -> Result<PerformanceReport, ImportError> {
+    let loaded = pack::load_pack(instance_path, options.cache_dir).map_err(map_load_error)?;
+    let descriptors: Vec<_> = loaded
+        .mods
+        .into_iter()
+        .map(|pack_mod| pack_mod.descriptor)
+        .collect();
+    let game_dir = client_game_dir(instance_path);
+    let (config, config_warnings) = match client_config::read_client_config(&game_dir) {
+        Ok(config) => (config, Vec::new()),
+        Err(error) => (
+            ClientConfigSnapshot::default(),
+            vec![format!("Не удалось прочитать конфиг: {error}")],
+        ),
+    };
+    let mut report = analyze_performance(&descriptors, &config);
+    report.config_warnings = config_warnings;
+    Ok(report)
+}
+
+/// Resolves the game directory (`minecraft/`) for the client config reader
+/// using the same pack layouts as `adapters::pack`.
+fn client_game_dir(pack_path: &Path) -> PathBuf {
+    if pack_path.join("mmc-pack.json").is_file() {
+        return pack_path.join("minecraft");
+    }
+    if pack_path.file_name().is_some_and(|name| name == "mods") {
+        if let Some(parent) = pack_path.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    if pack_path.join("options.txt").is_file() || pack_path.join("shaderpacks").is_dir() {
+        return pack_path.to_path_buf();
+    }
+    let nested = pack_path.join("minecraft");
+    if nested.is_dir() {
+        return nested;
+    }
+    pack_path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn client_game_dir_prefers_options_in_same_path() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("options.txt"), "renderDistance:12\n").unwrap();
+        assert_eq!(client_game_dir(temp.path()), temp.path());
+    }
+
+    #[test]
+    fn client_game_dir_finds_nested_minecraft_without_mmc_pack() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("minecraft")).unwrap();
+        assert_eq!(client_game_dir(temp.path()), temp.path().join("minecraft"));
+    }
+
+    #[test]
+    fn client_game_dir_falls_back_to_pack_path() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(client_game_dir(temp.path()), temp.path());
+    }
 }
 
 /// Saves or clears (`None`) a user decision and re-runs the analysis so the

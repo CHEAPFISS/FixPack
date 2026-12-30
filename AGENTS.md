@@ -37,6 +37,7 @@ crates/fixpack-core/       # всё, что не зависит от Tauri
     analysis.rs            # analyze/analyze_with_items -> PackAnalysis
     items.rs               # дубли, правила CATEGORIES, jar-сигнатуры, Jaccard, IndexSimilarity
     overlap_review.rs      # вердикты ИИ: ReviewVerdict, OverlapReview, apply_review
+    performance.rs         # статические правила FPS: ClientConfigSnapshot, PerformanceRule/Finding/Report
   src/adapters/            # чтение файлов и внешних форматов
     pack.rs                # детект формата, чтение mmc-pack.json, список jar
     jar.rs                 # чтение jar (zip), загрузчик, Jar-in-Jar, JarFingerprint, кэш метаданных
@@ -44,20 +45,22 @@ crates/fixpack-core/       # всё, что не зависит от Tauri
     neoforge.rs            # парсер META-INF/(neoforge.)mods.toml
     snbt.rs                # SNBT-парсер/писатель FTB (порядок, комментарии, round-trip)
     quest_book.rs          # импорт/сохранение книги квестов: снимки, конфликты, бэкапы, атомарная запись
+    client_config.rs       # чтение options.txt и shaderpacks/ в ClientConfigSnapshot
     index.rs               # поиск/чтение fixpack-index.json, кэш по sha1
     review.rs              # чтение/запись fixpack-overlaps-review/manual.json
     fingerprint.rs         # дешёвый отпечаток входов анализа (mtime/size)
     sha1.rs                # потоковый SHA-1 для ключей кэша (не для безопасности)
-  src/application.rs       # сценарии load_and_analyze*, save_ai_*, save_overlap_decision*, книги квестов
+  src/application.rs       # сценарии load_and_analyze*, save_ai_*, save_overlap_decision*, книги квестов, analyze_fps*
   src/lib.rs               # публичные реэкспорты fixpack-core
   tests/                   # интеграционные тесты через временные фикстуры
     quests.rs              # импорт/сохранение книги квестов, round-trip, конфликты, бэкапы
+    performance.rs         # analyze_fps, правила производительности и чтение конфигов
 crates/fixpack-mcp/        # MCP-сервер (stdio + HTTP fallback): транспорт + кэш анализа
   src/lib.rs               # JSON-RPC диспетчер, инструменты, кэш PackAnalysis, HTTP-транспорт
   src/main.rs              # CLI: --pack, --index, --cache-dir, --http
   tests/mcp.rs             # тесты протокола, инструментов, HTTP и stdio
 src-tauri/                 # композиция: Tauri-команды, capabilities, конфиг, app-cache
-  src/lib.rs               # analyze_pack, save_overlap_decision, save_report + команды книги квестов
+  src/lib.rs               # analyze_pack, analyze_fps, save_overlap_decision, save_report + команды книги квестов
   src/mcp.rs               # запуск/остановка/статус sidecar fixpack-mcp
 scripts/
   stage-mcp-sidecar.sh     # staged-бинарник fixpack-mcp для Tauri externalBin
@@ -70,10 +73,11 @@ src/                       # React-фронтенд
   lib/report.ts            # Markdown/JSON отчёт
   components/              # Welcome, PackHeader, ModGraph, ModNodeView, ModsTab,
                            # ModDetails, ItemsTab, OverlapsTab, McpPanel, IssuesTab,
-                           # QuestsTab (вкладка «Квесты»: канвас, инспектор, валидация, бэкапы)
+                           # QuestsTab (вкладка «Квесты»: канвас, инспектор, валидация, бэкапы),
+                           # PerformanceTab (вкладка «Производительность»: сводка конфига, рекомендации)
   App.tsx, styles.css
 tools/fixpack-export/      # Gradle multi-project: common + NeoForge-мод /fixpack export (1.20.1, 1.21.1) + README
-docs/                      # PLAN.md, INDEX_FORMAT.md, OVERLAP_REVIEW_FORMAT.md, MCP.md, ARCHITECTURE.md, QUESTS_FORMAT.md
+docs/                      # PLAN.md, INDEX_FORMAT.md, OVERLAP_REVIEW_FORMAT.md, MCP.md, ARCHITECTURE.md, QUESTS_FORMAT.md, PERFORMANCE_RULES.md
 ```
 
 ## Границы слоёв
@@ -84,7 +88,7 @@ docs/                      # PLAN.md, INDEX_FORMAT.md, OVERLAP_REVIEW_FORMAT.md,
 - `domain/*` не импортирует adapters, application, Tauri, serde_json/zip/toml и не делает I/O.
   Serde-производные на выходных DTO допустимы, но без логики сериализации.
 - `adapters/*` превращает файлы в доменные типы; ошибки адаптеров (`PackLoadError`, `JarError`,
-  `IndexLoadError`, `ReviewError`, `QuestBookError`) не протекают наружу — `application` мапит их в `ImportError`
+  `IndexLoadError`, `ReviewError`, `QuestBookError`, `ClientConfigError`) не протекают наружу — `application` мапит их в `ImportError`
   (ошибки индекса не валят импорт: попадают в `ItemIndexView.error`/`error_kind`).
 - `application.rs` — сценарии `load_and_analyze*`, `save_ai_verdict*`,
   `save_ai_suggested_pair*`, `save_overlap_decision*`, книги квестов (`load_quest_book`,
@@ -230,6 +234,20 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
     зависимостей и `quest_links`, инспектор, undo/redo, панель валидации с переходом к
     проблеме, поиск по заголовкам/id/предметам, dirty-индикатор, диалог сохранения со
     списком изменённых файлов и бэкапами; напоминание закрыть игру.
+- Статический анализ FPS (этап 4):
+  - правила (`domain/performance.rs`, `performance_rules()`): 14 эвристик по рендер-модам
+    (Sodium/Embeddium/Rubidium/Magnesium), OptiFine, загрузчикам шейдеров, известным тяжёлым
+    модам, повторам `CATEGORIES` и настройкам `options.txt`; приоритеты/категории,
+    `PerformanceFinding` с доказательствами (текущее → рекомендуемое, моды);
+  - конфиги (`adapters/client_config.rs`): `options.txt` и список `shaderpacks/` только
+    читаются; отсутствующие/битые значения пропускаются, ошибка чтения даёт
+    `configWarnings`; OptiFine без метаданных синтезируется по имени jar (`OptiFine_*.jar`,
+    `optifine.jar`);
+  - сценарии `analyze_fps`/`analyze_fps_with_options` (IPC `analyze_fps`), вкладка
+    «Производительность» (сводка конфига с русскими подписями, фильтры по приоритету и
+    категории, чипы модов с переходом в «Моды», предупреждения конфига) и раздел
+    «Производительность» в `.md`/`.json` отчёте, если анализ выполнялся; см.
+    `docs/PERFORMANCE_RULES.md`.
 
 ## Известные ограничения
 
@@ -292,10 +310,16 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
   Канвас рендерит выбранную главу (вся книга разом не выводится); lang-правки
   Modern-книги идут через inline-значения (ядро раскладывает по lang); `autofocus` и
   прочие поля глав не редактируются (raw-редактора глав в UI нет).
+- Производительность: правила — эвристики без обещаний прироста FPS и без измерений;
+  конфиги только читаются, автоприменения нет.
+- `sodium-options.json`, `embeddium-options.json`, `iris.properties` не читаются (нет полей
+  в снимке и правил); проверки `environment` (клиентские/серверные моды) отложены.
 
 ## Дорожная карта
 
-Подробный план — `docs/PLAN.md`. Порядок этапов:
+Подробный план — `docs/PLAN.md`. Текущий порядок работ: п.4 (оптимизация FPS) — в работе
+(остатки: Spark-профили §6.2, sodium/iris-конфиги, environment); затем хвосты квестов
+(п.3, см. ограничения), затем M4 (п.2), затем конфликты v2/ИИ (п.5).
 
 1. **Индекс предметов + повторы функционала** — DoD закрыт (export-мод 0.2.0 с
    `creativeTab`, кэш по sha1, фильтры предметов и повторов, Jaccard, сигнатуры jar с
@@ -306,5 +330,7 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
    импорт/валидация, редактор базовых операций, бэкапы и восстановление; остаются создание/
    правка глав и групп, переносы между главами, `quest_links`/`images`, редактор переводов и
    специализированные типы задач/наград (см. ограничения).
-4. **Оптимизация под FPS:** статические правила по модам/конфигам, затем Spark/логи.
+4. **Оптимизация под FPS:** статические правила, конфиги и вкладка «Производительность»
+   готовы; остаются Spark-профили/логи (§6.2), sodium/embeddium/iris-конфиги и
+   environment-проверки.
 5. **Конфликты v2** и **ИИ-ассистент** (tool-calling к графу и индексу).

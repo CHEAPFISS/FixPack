@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 
 import {
+  analyzeFps,
   analyzePack,
   exportReport,
   pickIndexFile,
@@ -8,7 +9,7 @@ import {
   saveOverlapDecision,
 } from "./lib/ipc";
 import { buildReport } from "./lib/report";
-import type { PackAnalysis, ReviewVerdict } from "./lib/types";
+import type { PackAnalysis, PerformanceReport, ReviewVerdict } from "./lib/types";
 import { IssuesTab } from "./components/IssuesTab";
 import { ItemsTab } from "./components/ItemsTab";
 import { ModDetails } from "./components/ModDetails";
@@ -16,10 +17,18 @@ import { ModGraph } from "./components/ModGraph";
 import { ModsTab } from "./components/ModsTab";
 import { OverlapsTab } from "./components/OverlapsTab";
 import { PackHeader } from "./components/PackHeader";
+import { PerformanceTab } from "./components/PerformanceTab";
 import { QuestsTab } from "./components/QuestsTab";
 import { Welcome } from "./components/Welcome";
 
-type Tab = "graph" | "mods" | "items" | "overlaps" | "quests" | "issues";
+type Tab =
+  | "graph"
+  | "mods"
+  | "items"
+  | "overlaps"
+  | "quests"
+  | "issues"
+  | "performance";
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: "graph", label: "Граф" },
@@ -28,6 +37,7 @@ const TABS: Array<{ id: Tab; label: string }> = [
   { id: "overlaps", label: "Повторы" },
   { id: "quests", label: "Квесты" },
   { id: "issues", label: "Проблемы" },
+  { id: "performance", label: "Производительность" },
 ];
 
 /**
@@ -44,6 +54,9 @@ export default function App() {
   const [showIsolated, setShowIsolated] = useState(false);
   const [indexOverride, setIndexOverride] = useState<string | null>(null);
   const [questsDirty, setQuestsDirty] = useState(false);
+  const [performanceReport, setPerformanceReport] = useState<PerformanceReport | null>(null);
+  const [performanceLoading, setPerformanceLoading] = useState(false);
+  const [performanceError, setPerformanceError] = useState<string | null>(null);
 
   const modsByKey = useMemo(
     () => new Map((analysis?.mods ?? []).map((mod) => [mod.key, mod])),
@@ -79,6 +92,8 @@ export default function App() {
       setIndexOverride(null);
       const result = await analyzePack(directory);
       setAnalysis(result);
+      setPerformanceReport(null);
+      setPerformanceError(null);
       setTab("graph");
       setSelectedKey(null);
     } catch (caught) {
@@ -94,7 +109,7 @@ export default function App() {
     }
     setStatusMessage(null);
     try {
-      const report = buildReport(analysis);
+      const report = buildReport(analysis, performanceReport);
       const safeName = analysis.pack.name.replace(/[^\p{L}\p{N}_-]+/gu, "_") || "pack";
       const saved = await exportReport(
         `${safeName}-fixpack-report.md`,
@@ -119,6 +134,8 @@ export default function App() {
       setError(null);
       const result = await analyzePack(analysis.pack.sourcePath, indexOverride);
       setAnalysis(result);
+      setPerformanceReport(null);
+      setPerformanceError(null);
       setStatusMessage("Сборка обновлена");
     } catch (caught) {
       setError(describeError(caught));
@@ -175,6 +192,38 @@ export default function App() {
   }
 
   const selectedMod = selectedKey ? (modsByKey.get(selectedKey) ?? null) : null;
+
+  async function handleAnalyzePerformance() {
+    if (!analysis) {
+      return;
+    }
+    setPerformanceLoading(true);
+    setPerformanceError(null);
+    try {
+      const result = await analyzeFps(analysis.pack.sourcePath);
+      setPerformanceReport(result);
+    } catch (caught) {
+      setPerformanceError(describeError(caught));
+    } finally {
+      setPerformanceLoading(false);
+    }
+  }
+
+  function handleSelectPerformanceMod(modId: string) {
+    if (!analysis) {
+      return;
+    }
+    const key =
+      modKeysById.get(modId) ??
+      analysis.mods.find(
+        (mod) => mod.modId.toLowerCase() === modId.toLowerCase(),
+      )?.key;
+    if (!key) {
+      return;
+    }
+    setSelectedKey(key);
+    setTab("mods");
+  }
 
   function handleSelectTab(nextTab: Tab) {
     if (tab === "quests" && nextTab !== "quests" && questsDirty) {
@@ -279,8 +328,18 @@ export default function App() {
               onSelectMod={setSelectedKey}
             />
           )}
+          {tab === "performance" && (
+            <PerformanceTab
+              packPath={analysis.pack.sourcePath}
+              report={performanceReport}
+              loading={performanceLoading}
+              error={performanceError}
+              onAnalyze={() => void handleAnalyzePerformance()}
+              onSelectMod={handleSelectPerformanceMod}
+            />
+          )}
         </section>
-        {selectedMod && tab !== "quests" && (
+        {selectedMod && tab !== "quests" && tab !== "performance" && (
           <ModDetails
             mod={selectedMod}
             modsByKey={modsByKey}

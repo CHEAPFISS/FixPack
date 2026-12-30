@@ -533,6 +533,16 @@ const CATEGORIES: &[Category] = &[
     },
 ];
 
+/// Returns `(known_ids, label)` of a built-in overlap category. Used by the
+/// performance rules to reuse the same mod id catalog without duplicating it;
+/// the full `CATEGORIES` table stays private.
+pub(crate) fn category_known_ids(id: &str) -> Option<(&'static [&'static str], &'static str)> {
+    CATEGORIES
+        .iter()
+        .find(|category| category.id == id)
+        .map(|category| (category.known_ids, category.label))
+}
+
 const MANUAL_PAIR_RECOMMENDATION: &str =
     "Проверьте вручную, не версии ли это одного мода или форка";
 const SUGGESTED_RECOMMENDATION: &str = "Проверьте пару — предложено ИИ";

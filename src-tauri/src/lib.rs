@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use fixpack_core::domain::overlap_review::ReviewVerdict;
 use fixpack_core::domain::quest::QuestBook;
 use fixpack_core::{
-    FileSnapshot, LoadOptions, LoadedQuestBook, PackAnalysis, QuestBackupInfo, QuestIssue,
-    QuestSavePreview, QuestSaveResult,
+    FileSnapshot, LoadOptions, LoadedQuestBook, PackAnalysis, PerformanceReport, QuestBackupInfo,
+    QuestIssue, QuestSavePreview, QuestSaveResult,
 };
 use tauri::Manager;
 
@@ -33,6 +33,21 @@ fn analyze_pack(
         Path::new(&path),
         LoadOptions {
             index_path: index_path.as_deref().map(Path::new),
+            cache_dir: cache_dir.as_deref(),
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Runs the static performance analysis for a pack (reads options/shaderpacks,
+/// never modifies files).
+#[tauri::command]
+fn analyze_fps(app: tauri::AppHandle, instance_path: String) -> Result<PerformanceReport, String> {
+    let cache_dir = fixpack_cache_dir(&app);
+    fixpack_core::analyze_fps_with_options(
+        Path::new(&instance_path),
+        LoadOptions {
+            index_path: None,
             cache_dir: cache_dir.as_deref(),
         },
     )
@@ -160,6 +175,7 @@ pub fn run() {
         .manage(mcp::McpState::default())
         .invoke_handler(tauri::generate_handler![
             analyze_pack,
+            analyze_fps,
             save_report,
             save_overlap_decision,
             load_quest_book,

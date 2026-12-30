@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use super::jar::{self, JarError};
-use crate::domain::metadata::LoaderKind;
+use crate::domain::metadata::{JarFingerprint, LoaderKind, ModDescriptor};
 use crate::domain::pack::{
     BundledMod, FailedFileKind, FailedModFile, LoadedPack, PackFormat, PackInfo, PackMod,
 };
@@ -41,19 +41,61 @@ pub fn load_pack(path: &Path, cache_dir: Option<&Path>) -> Result<LoadedPack, Pa
     let resolved = detect_directory(path)?;
     let neoforge_47 = resolved.info.neoforge_is_legacy_47();
     let mut failed = Vec::new();
-    let (mods, bundled) = load_mods(
+    let (mut mods, bundled) = load_mods(
         &resolved.mods_dir,
         resolved.info.loader,
         neoforge_47,
         cache_dir,
         &mut failed,
     )?;
+    // Legacy OptiFine jars carry no mod metadata and land in `failed`; expose
+    // them as an `optifine` mod by file name unless the id is already loaded.
+    if !mods
+        .iter()
+        .any(|pack_mod| pack_mod.descriptor.id.eq_ignore_ascii_case(OPTIFINE_MOD_ID))
+    {
+        if let Some(file_name) = failed
+            .iter()
+            .find(|failed| is_optifine_jar(&failed.file_name))
+            .map(|failed| failed.file_name.clone())
+        {
+            mods.push(PackMod {
+                file_name: file_name.clone(),
+                descriptor: optifine_descriptor(resolved.info.loader, &file_name),
+            });
+            mods.sort_by(|left, right| left.file_name.cmp(&right.file_name));
+        }
+    }
     Ok(LoadedPack {
         info: resolved.info,
         mods,
         bundled,
         failed,
     })
+}
+
+const OPTIFINE_MOD_ID: &str = "optifine";
+
+/// Matches real OptiFine jar names (`OptiFine_1.20.1_HD_U_I6.jar`,
+/// `optifine.jar`) and avoids false positives like `optifineapi.jar`.
+fn is_optifine_jar(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.starts_with("optifine_") || lower == "optifine.jar"
+}
+
+fn optifine_descriptor(loader: LoaderKind, file_name: &str) -> ModDescriptor {
+    ModDescriptor {
+        id: OPTIFINE_MOD_ID.to_string(),
+        name: "OptiFine".to_string(),
+        version: String::new(),
+        description: Some(format!("Найден по имени файла: {file_name}")),
+        authors: Vec::new(),
+        loader,
+        environment: None,
+        dependencies: Vec::new(),
+        provides: Vec::new(),
+        fingerprint: JarFingerprint::default(),
+    }
 }
 
 fn detect_directory(path: &Path) -> Result<ResolvedPack, PackLoadError> {

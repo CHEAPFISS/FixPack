@@ -1,10 +1,23 @@
 import {
+  ambientOcclusionLabel,
+  booleanSettingLabel,
+  cloudsSettingLabel,
   formatLabels,
+  graphicsModeLabel,
   issueKindLabels,
   loaderLabels,
+  numberSettingLabel,
   overlapConfidenceLabels,
+  particlesSettingLabel,
+  performanceCategoryLabels,
+  performancePriorityLabels,
 } from "./format";
-import type { OverlapConfidence, PackAnalysis } from "./types";
+import type {
+  ClientConfigSnapshot,
+  OverlapConfidence,
+  PackAnalysis,
+  PerformanceReport,
+} from "./types";
 
 const confidenceOrder: Record<OverlapConfidence, number> = {
   high: 0,
@@ -22,7 +35,10 @@ export interface Report {
  * capped in Markdown, and JSON omits full `items`/`recipes` arrays (they can
  * be megabytes); the summary and heuristic sections stay complete.
  */
-export function buildReport(analysis: PackAnalysis): Report {
+export function buildReport(
+  analysis: PackAnalysis,
+  performance: PerformanceReport | null = null,
+): Report {
   const { pack, mods, issues, summary, items } = analysis;
   const MAX_REPORT_GROUPS = 50;
   const lines: string[] = [];
@@ -46,6 +62,39 @@ export function buildReport(analysis: PackAnalysis): Report {
     }
   }
   lines.push("");
+
+  if (performance) {
+    lines.push("## Производительность");
+    lines.push("");
+    lines.push(`- Конфигурация: ${configSummary(performance.config)}`);
+    if (performance.configWarnings?.length) {
+      lines.push(
+        `- Предупреждения: ${performance.configWarnings.join("; ")}`,
+      );
+    }
+    if (performance.findings.length === 0) {
+      lines.push("Рекомендаций нет.");
+    } else {
+      for (const finding of performance.findings) {
+        const priority =
+          performancePriorityLabels[finding.priority] ?? finding.priority;
+        const category =
+          performanceCategoryLabels[finding.category] ?? finding.category;
+        const change =
+          finding.currentValue !== null || finding.suggestedValue !== null
+            ? ` (${finding.currentValue ?? "—"} → ${finding.suggestedValue ?? "—"})`
+            : "";
+        const mods =
+          finding.modIds.length > 0
+            ? `; моды: ${finding.modIds.map((id) => `\`${id}\``).join(", ")}`
+            : "";
+        lines.push(
+          `- **${priority} · ${category}** \`${finding.ruleId}\`: ${finding.message}${change}${mods}`,
+        );
+      }
+    }
+    lines.push("");
+  }
 
   lines.push("## Моды");
   lines.push("");
@@ -193,6 +242,7 @@ export function buildReport(analysis: PackAnalysis): Report {
       items: [],
       recipes: [],
     },
+    ...(performance ? { performance } : {}),
   };
 
   return {
@@ -214,4 +264,22 @@ function verdictLabel(
     case "compatible_addition":
       return `${prefix}: совместимое дополнение`;
   }
+}
+
+function configSummary(config: ClientConfigSnapshot): string {
+  const shaderPacks = config.shaderPacks.filter((name) => name.trim().length > 0);
+  return [
+    `дистанция прорисовки ${numberSettingLabel(config.renderDistance)}`,
+    `дистанция симуляции ${numberSettingLabel(config.simulationDistance)}`,
+    `графика ${graphicsModeLabel(config.graphics)}`,
+    `частицы ${particlesSettingLabel(config.particles)}`,
+    `тени сущностей ${booleanSettingLabel(config.entityShadows)}`,
+    `VSync ${booleanSettingLabel(config.vsync)}`,
+    `лимит FPS ${numberSettingLabel(config.maxFps)}`,
+    `mipmap ${numberSettingLabel(config.mipmapLevels)}`,
+    `смешивание биомов ${numberSettingLabel(config.biomeBlendRadius)}`,
+    `облака ${cloudsSettingLabel(config.clouds)}`,
+    `сглаженное освещение ${ambientOcclusionLabel(config.ambientOcclusion)}`,
+    `шейдер-паки ${shaderPacks.length > 0 ? shaderPacks.join(", ") : "—"}`,
+  ].join(", ");
 }
