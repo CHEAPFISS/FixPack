@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use super::jar::{self, JarError};
+use super::pack_archive::{self, PackArchiveError, PackArchiveKind};
 use crate::domain::metadata::{JarFingerprint, LoaderKind, ModDescriptor};
 use crate::domain::pack::{
-    BundledMod, FailedFileKind, FailedModFile, LoadedPack, PackFormat, PackInfo, PackMod,
+    BundledMod, CurseForgeManifest, FailedFileKind, FailedModFile, LoadedPack, ModrinthManifest,
+    PackFormat, PackInfo, PackMod,
 };
 
 #[derive(Debug, Error)]
@@ -165,8 +167,9 @@ pub(crate) fn detect_mods_dir(path: &Path) -> Option<PathBuf> {
     contains_jar(path).then(|| path.to_path_buf())
 }
 
-/// Detects `.mrpack` (Modrinth) and CurseForge zips by their manifest entry so
-/// the user gets a clear "next stage" message.
+/// Detects `.mrpack` (Modrinth) and CurseForge zips by their manifest content,
+/// parses the manifest locally and returns an informative "download next stage"
+/// message. Other zips/files produce the previous "not a pack" error.
 fn detect_archive(path: &Path) -> PackLoadError {
     let file_name = path
         .file_name()
@@ -178,24 +181,103 @@ fn detect_archive(path: &Path) -> PackLoadError {
         .unwrap_or("")
         .to_ascii_lowercase();
     if matches!(extension.as_str(), "mrpack" | "zip" | "jar") {
-        if let Ok(file) = File::open(path) {
-            if let Ok(mut archive) = zip::ZipArchive::new(file) {
-                if archive.by_name("modrinth.index.json").is_ok() {
-                    return PackLoadError::Unsupported(format!(
-                        "«{file_name}» — архив Modrinth (.mrpack). Импорт сетевых форматов запланирован на следующий этап"
-                    ));
-                }
-                if archive.by_name("manifest.json").is_ok() {
-                    return PackLoadError::Unsupported(format!(
-                        "«{file_name}» — архив CurseForge. Импорт сетевых форматов запланирован на следующий этап"
-                    ));
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) => return PackLoadError::Io(format!("{}: {error}", path.display())),
+        };
+        return match pack_archive::detect_archive_kind(file) {
+            Ok(Some(PackArchiveKind::Modrinth)) => {
+                let file = match File::open(path) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        return PackLoadError::Io(format!("{}: {error}", path.display()));
+                    }
+                };
+                match pack_archive::read_modrinth_manifest(file) {
+                    Ok(manifest) => PackLoadError::Unsupported(modrinth_pack_message(&manifest)),
+                    Err(error) => map_archive_error(error, &file_name),
                 }
             }
-        }
+            Ok(Some(PackArchiveKind::CurseForge)) => {
+                let file = match File::open(path) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        return PackLoadError::Io(format!("{}: {error}", path.display()));
+                    }
+                };
+                match pack_archive::read_curseforge_manifest(file) {
+                    Ok(manifest) => PackLoadError::Unsupported(curseforge_pack_message(&manifest)),
+                    Err(error) => map_archive_error(error, &file_name),
+                }
+            }
+            Ok(None) => PackLoadError::Unsupported(format!(
+                "файл «{file_name}» не является сборкой Modrinth (.mrpack) или CurseForge zip"
+            )),
+            Err(error) => map_archive_error(error, &file_name),
+        };
     }
     PackLoadError::Unsupported(format!(
         "файл «{file_name}» не является поддерживаемой сборкой"
     ))
+}
+
+fn map_archive_error(error: PackArchiveError, file_name: &str) -> PackLoadError {
+    match error {
+        PackArchiveError::Io(message) => PackLoadError::Io(message),
+        PackArchiveError::NotModpack(message) => {
+            PackLoadError::Unsupported(format!("«{file_name}» не является сборкой: {message}"))
+        }
+        other => PackLoadError::Unsupported(format!("«{file_name}»: {other}")),
+    }
+}
+
+fn loader_with_version(loader: LoaderKind, version: Option<&str>) -> String {
+    match version.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(version) => format!("{} {version}", loader.label()),
+        None => loader.label().to_string(),
+    }
+}
+
+fn plural_mods(count: usize) -> &'static str {
+    let mod100 = count % 100;
+    let mod10 = count % 10;
+    if (11..=14).contains(&mod100) {
+        "модов"
+    } else {
+        match mod10 {
+            1 => "мод",
+            2..=4 => "мода",
+            _ => "модов",
+        }
+    }
+}
+
+fn modrinth_pack_message(manifest: &ModrinthManifest) -> String {
+    let minecraft = manifest
+        .minecraft_version
+        .as_deref()
+        .unwrap_or("версия неизвестна");
+    format!(
+        "Сборка Modrinth «{}» {} (MC {}, {}): {} {}. Скачивание — следующий этап M4",
+        manifest.name,
+        manifest.version_id,
+        minecraft,
+        loader_with_version(manifest.loader, manifest.loader_version.as_deref()),
+        manifest.files.len(),
+        plural_mods(manifest.files.len())
+    )
+}
+
+fn curseforge_pack_message(manifest: &CurseForgeManifest) -> String {
+    format!(
+        "Сборка CurseForge «{}» {} (MC {}, {}): {} {}. Скачивание — следующий этап M4",
+        manifest.name,
+        manifest.version,
+        manifest.minecraft_version,
+        loader_with_version(manifest.loader, manifest.loader_version.as_deref()),
+        manifest.files.len(),
+        plural_mods(manifest.files.len())
+    )
 }
 
 /// Reads loader and Minecraft versions from `mmc-pack.json`.

@@ -148,8 +148,12 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
 ## Реализовано (v0.1-прототип)
 
 - Детект: инстанс Prism/MultiMC (`mmc-pack.json` + `minecraft/mods`), папка с `mods/`,
-  папка с jar-файлами. `.mrpack` и CurseForge zip распознаются, но пока возвращают
-  понятную ошибку «следующий этап».
+  папка с jar-файлами. `.mrpack` (Modrinth) и CurseForge zip распознаются по содержимому
+  манифеста и разбираются локально (`adapters/pack_archive.rs`, DTO в `domain/pack.rs`):
+  проверка относительных путей/лимитов/zip-безопасности (только Stored/Deflate, symlink
+  отклоняются, манифест ≤4 МиБ, ≤50k записей), валидация схемы; возвращается понятное
+  сообщение с именем/версией сборки, MC, загрузчиком и числом модов — скачивание и
+  распаковка это следующий этап M4.2.
 - Парсеры `fabric.mod.json` (`depends`, `recommends`, `suggests`, `breaks`, `conflicts`,
   `provides`; ленивый разбор control chars внутри JSON-строк — совместимость с Gson/Fabric
   Loader) и `mods.toml` (`[[mods]]`, `[[dependencies.<id>]]`, подстановка

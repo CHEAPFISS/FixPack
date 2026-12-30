@@ -1,7 +1,9 @@
 //! Pack structure produced by adapters: detected format, loaded top-level mods,
 //! nested bundled mods and files that could not be read.
 
-use serde::Serialize;
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 
 use super::metadata::{LoaderKind, ModDescriptor};
 
@@ -13,6 +15,85 @@ pub enum PackFormat {
     ModrinthPack,
     CurseForgeZip,
     Unknown,
+}
+
+/// Environment support value in a Modrinth `.mrpack` file entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModrinthEnvSupport {
+    Required,
+    Optional,
+    Unsupported,
+}
+
+/// Optional `env` object of a Modrinth file entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModrinthEnv {
+    pub client: Option<ModrinthEnvSupport>,
+    pub server: Option<ModrinthEnvSupport>,
+}
+
+/// Hashes of a downloaded file; each hash is optional in the parser.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModrinthHashes {
+    pub sha1: Option<String>,
+    pub sha512: Option<String>,
+}
+
+/// One file entry of `modrinth.index.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModrinthFile {
+    pub path: String,
+    pub hashes: ModrinthHashes,
+    pub env: Option<ModrinthEnv>,
+    pub downloads: Vec<String>,
+    pub file_size: Option<u64>,
+    pub version_id: Option<String>,
+    pub project_id: Option<String>,
+}
+
+/// Parsed local Modrinth pack manifest (`modrinth.index.json`, format v1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModrinthManifest {
+    pub game: String,
+    pub format_version: u32,
+    pub version_id: String,
+    pub name: String,
+    pub summary: Option<String>,
+    pub minecraft_version: Option<String>,
+    pub loader: LoaderKind,
+    pub loader_version: Option<String>,
+    pub dependencies: BTreeMap<String, String>,
+    pub files: Vec<ModrinthFile>,
+}
+
+/// One file entry of a CurseForge `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurseForgeFile {
+    pub project_id: u64,
+    pub file_id: u64,
+    pub required: bool,
+    pub is_locked: Option<bool>,
+}
+
+/// Parsed local CurseForge pack manifest (`manifest.json`, manifestVersion 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurseForgeManifest {
+    pub manifest_version: u32,
+    pub name: String,
+    pub version: String,
+    pub author: Option<String>,
+    pub minecraft_version: String,
+    pub loader: LoaderKind,
+    pub loader_version: Option<String>,
+    pub overrides: Option<String>,
+    pub files: Vec<CurseForgeFile>,
 }
 
 /// Detected pack info shown in the header; `loader_version` and
