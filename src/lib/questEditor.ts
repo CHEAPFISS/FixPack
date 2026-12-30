@@ -19,6 +19,7 @@ import type {
   QuestTask,
   QuestTaskKind,
   QuestText,
+  TableRef,
 } from "./types";
 
 /** Maximum number of undo snapshots kept in memory. */
@@ -562,13 +563,93 @@ export function createQuest(id: string, x: number, y: number): Quest {
   };
 }
 
-export const BASIC_TASK_KINDS = ["item", "checkmark"] as const;
+export const BASIC_TASK_KINDS = [
+  "item",
+  "checkmark",
+  "xp",
+  "kill",
+  "dimension",
+  "stat",
+  "advancement",
+  "biome",
+  "structure",
+  "gamestage",
+] as const;
 
 export type BasicTaskKind = (typeof BASIC_TASK_KINDS)[number];
 
-export const BASIC_REWARD_KINDS = ["item", "xp", "command"] as const;
+export const BASIC_REWARD_KINDS = [
+  "item",
+  "xp",
+  "command",
+  "xp_levels",
+  "toast",
+  "gamestage",
+  "advancement",
+  "choice",
+  "loot",
+  "random",
+  "all_table",
+] as const;
 
 export type BasicRewardKind = (typeof BASIC_REWARD_KINDS)[number];
+
+export function isTableRewardKind(kind: QuestRewardKind): boolean {
+  return (
+    kind === "choice" ||
+    kind === "all_table" ||
+    kind === "random" ||
+    kind === "loot"
+  );
+}
+
+/** Parses a table id input: signed decimal long or 16 hex digits (`0x` optional). */
+export function parseTableIdInput(
+  input: string,
+): { value: TableRef | null; valid: boolean } {
+  const trimmed = input.trim();
+  if (trimmed.length === 0) {
+    return { value: null, valid: true };
+  }
+  const prefixedHex = /^0x[0-9a-fA-F]{1,16}$/i.test(trimmed);
+  const bareHex =
+    /^[0-9a-fA-F]{16}$/.test(trimmed) && /[a-fA-F]/.test(trimmed);
+  if (prefixedHex || bareHex) {
+    let value = BigInt(
+      trimmed.toLowerCase().startsWith("0x") ? trimmed : `0x${trimmed}`,
+    );
+    if (value >= 0x8000000000000000n) {
+      value -= 0x10000000000000000n;
+    }
+    const decimal = value.toString(10);
+    return { value: { id: decimal, raw: decimal }, valid: true };
+  }
+  if (/^-?\d{1,19}$/.test(trimmed)) {
+    const value = BigInt(trimmed);
+    if (
+      value >= -9223372036854775808n &&
+      value <= 9223372036854775807n
+    ) {
+      const decimal = value.toString(10);
+      return { value: { id: decimal, raw: decimal }, valid: true };
+    }
+  }
+  return { value: null, valid: false };
+}
+
+/** Table reference from a book reward-table hex id (converted to signed long). */
+export function tableRefFromHexId(hexId: string): TableRef | null {
+  const trimmed = hexId.trim();
+  if (!/^[0-9a-fA-F]{16}$/.test(trimmed)) {
+    return null;
+  }
+  let value = BigInt(`0x${trimmed}`);
+  if (value >= 0x8000000000000000n) {
+    value -= 0x10000000000000000n;
+  }
+  const decimal = value.toString(10);
+  return { id: decimal, raw: decimal };
+}
 
 export function defaultItemTaskFields(profile: QuestBookProfile): ItemTaskFields {
   return {
@@ -588,13 +669,54 @@ export function createTask(
   kind: BasicTaskKind,
   profile: QuestBookProfile,
 ): QuestTask {
-  return {
+  const task: QuestTask = {
     id,
     kind,
     optionalTask: null,
     item: kind === "item" ? defaultItemTaskFields(profile) : null,
+    value: null,
+    points: null,
+    entity: null,
+    dimension: null,
+    stat: null,
+    advancement: null,
+    criterion: null,
+    biome: null,
+    structure: null,
+    stage: null,
     raw: { entries: [] },
   };
+  switch (kind) {
+    case "xp":
+      task.value = "1";
+      task.points = false;
+      break;
+    case "kill":
+      task.entity = "minecraft:zombie";
+      task.value = "100";
+      break;
+    case "dimension":
+      task.dimension = "minecraft:overworld";
+      break;
+    case "stat":
+      task.stat = "minecraft:jump";
+      task.value = "1";
+      break;
+    case "advancement":
+      task.advancement = "minecraft:story/root";
+      task.criterion = "";
+      break;
+    case "biome":
+      task.biome = "minecraft:plains";
+      break;
+    case "structure":
+      task.structure = "minecraft:mineshaft";
+      break;
+    case "gamestage":
+      task.stage = "";
+      break;
+  }
+  return task;
 }
 
 export function createReward(
@@ -602,7 +724,7 @@ export function createReward(
   kind: BasicRewardKind,
   profile: QuestBookProfile,
 ): QuestReward {
-  return {
+  const reward: QuestReward = {
     id,
     kind,
     item: kind === "item" ? setItemId(null, "minecraft:diamond", profile) : null,
@@ -617,8 +739,30 @@ export function createReward(
     excludeFromClaimAll: null,
     ignoreRewardBlocking: null,
     disableRewardScreenBlur: null,
+    xpLevels: null,
+    description: null,
+    stage: null,
+    stageRemove: null,
+    advancement: null,
+    criterion: null,
     raw: { entries: [] },
   };
+  switch (kind) {
+    case "xp_levels":
+      reward.xpLevels = "1";
+      break;
+    case "toast":
+      reward.description = "";
+      break;
+    case "gamestage":
+      reward.stage = "";
+      break;
+    case "advancement":
+      reward.advancement = "minecraft:story/root";
+      reward.criterion = "";
+      break;
+  }
+  return reward;
 }
 
 export function questRefFromId(id: string): QuestRef {

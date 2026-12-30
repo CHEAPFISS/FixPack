@@ -791,6 +791,26 @@ pub struct QuestTask {
     pub optional_task: Option<bool>,
     /// Поля item-задачи; `None` для остальных типов.
     pub item: Option<ItemTaskFields>,
+    /// Простые поля типов xp/kill/stat (`value`, NBT long).
+    #[serde(with = "long_serde::opt")]
+    pub value: Option<i64>,
+    /// `points` задачи xp.
+    pub points: Option<bool>,
+    /// `entity` задачи kill.
+    pub entity: Option<String>,
+    /// `dimension` задачи dimension.
+    pub dimension: Option<String>,
+    /// `stat` задачи stat.
+    pub stat: Option<String>,
+    /// `advancement`/`criterion` задачи advancement.
+    pub advancement: Option<String>,
+    pub criterion: Option<String>,
+    /// `biome` задачи biome.
+    pub biome: Option<String>,
+    /// `structure` задачи structure.
+    pub structure: Option<String>,
+    /// `stage` задачи gamestage.
+    pub stage: Option<String>,
     /// Исходный узел задачи; для `Unknown` не редактируется и сохраняется как есть.
     pub raw: RawCompound,
 }
@@ -909,6 +929,17 @@ pub struct QuestReward {
     pub ignore_reward_blocking: Option<bool>,
     /// 1.21.x: отключить размытие экрана награды.
     pub disable_reward_screen_blur: Option<bool>,
+    /// `xp_levels` награды xp_levels.
+    #[serde(with = "long_serde::opt")]
+    pub xp_levels: Option<i64>,
+    /// `description` награды toast.
+    pub description: Option<String>,
+    /// `stage`/`remove` награды gamestage.
+    pub stage: Option<String>,
+    pub stage_remove: Option<bool>,
+    /// `advancement`/`criterion` награды advancement.
+    pub advancement: Option<String>,
+    pub criterion: Option<String>,
     /// Исходный узел награды; для `Unknown` не редактируется и сохраняется как есть.
     pub raw: RawCompound,
 }
@@ -1188,6 +1219,16 @@ mod tests {
             kind,
             optional_task: None,
             item: None,
+            value: None,
+            points: None,
+            entity: None,
+            dimension: None,
+            stat: None,
+            advancement: None,
+            criterion: None,
+            biome: None,
+            structure: None,
+            stage: None,
             raw: RawCompound::new()
                 .with_comment("// task comment")
                 .with_field("custom_flag", RawTag::Int(7)),
@@ -1210,6 +1251,12 @@ mod tests {
             exclude_from_claim_all: None,
             ignore_reward_blocking: None,
             disable_reward_screen_blur: None,
+            xp_levels: None,
+            description: None,
+            stage: None,
+            stage_remove: None,
+            advancement: None,
+            criterion: None,
             raw: RawCompound::new()
                 .with_comment("# reward comment")
                 .with_field("extra", RawTag::string("keep")),
@@ -1235,6 +1282,16 @@ mod tests {
                 match_components: None,
                 task_screen_only: Some(false),
             }),
+            value: None,
+            points: None,
+            entity: None,
+            dimension: None,
+            stat: None,
+            advancement: None,
+            criterion: None,
+            biome: None,
+            structure: None,
+            stage: None,
             raw: RawCompound::new().with_field("count", RawTag::Long(64)),
         };
 
@@ -1259,6 +1316,12 @@ mod tests {
             exclude_from_claim_all: Some(false),
             ignore_reward_blocking: None,
             disable_reward_screen_blur: Some(true),
+            xp_levels: None,
+            description: None,
+            stage: None,
+            stage_remove: None,
+            advancement: None,
+            criterion: None,
             raw: RawCompound::new(),
         };
 

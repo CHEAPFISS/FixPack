@@ -359,6 +359,17 @@ export interface QuestTask {
   kind: QuestTaskKind;
   optionalTask: boolean | null;
   item: ItemTaskFields | null;
+  /** NBT long, строка для сохранения точности i64 в JS. */
+  value: string | null;
+  points: boolean | null;
+  entity: string | null;
+  dimension: string | null;
+  stat: string | null;
+  advancement: string | null;
+  criterion: string | null;
+  biome: string | null;
+  structure: string | null;
+  stage: string | null;
   raw: RawCompound;
 }
 
@@ -393,6 +404,13 @@ export interface QuestReward {
   excludeFromClaimAll: boolean | null;
   ignoreRewardBlocking: boolean | null;
   disableRewardScreenBlur: boolean | null;
+  /** NBT long (`xp_levels`), строка для сохранения точности i64 в JS. */
+  xpLevels: string | null;
+  description: string | null;
+  stage: string | null;
+  stageRemove: boolean | null;
+  advancement: string | null;
+  criterion: string | null;
   raw: RawCompound;
 }
 
@@ -649,6 +667,7 @@ export type QuestIssueKind =
   | "missingItem"
   | "duplicateTitle"
   | "missingDescription"
+  | "missingRequiredField"
   | "overlappingCoordinates"
   | "indexError";
 

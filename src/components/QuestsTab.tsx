@@ -49,11 +49,13 @@ import {
   groupRefFromId,
   inlineText,
   isQuestEditorDirty,
+  isTableRewardKind,
   isUnknownRewardKind,
   isUnknownTaskKind,
   itemIdOf,
   moveQuest,
   nextChapterOrderIndex,
+  parseTableIdInput,
   questDisplayTitle,
   questEditorReducer,
   questRefFromId,
@@ -61,6 +63,7 @@ import {
   removeChapter,
   removeChapterGroup,
   setItemId,
+  tableRefFromHexId,
   textDisplay,
   updateChapter,
   updateQuest,
@@ -88,6 +91,7 @@ import type {
   QuestTaskKind,
   RawCompound,
   RawTag,
+  TableRef,
   UnsupportedBookReason,
 } from "../lib/types";
 
@@ -445,6 +449,112 @@ function CommitOptionalNumberInput({
   );
 }
 
+interface CommitTableRefInputProps {
+  value: TableRef | null;
+  onCommit: (value: TableRef | null) => void;
+}
+
+function CommitTableRefInput({ value, onCommit }: CommitTableRefInputProps) {
+  const propValue = value ? (value.id ?? value.raw) : "";
+  const [draft, setDraft] = useState(propValue);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    setDraft(propValue);
+    setError(null);
+  }, [propValue]);
+  return (
+    <>
+      <input
+        type="text"
+        className="mono"
+        value={draft}
+        placeholder="5764607523034234881 или 0x5000000000000001"
+        onChange={(event) => {
+          setDraft(event.target.value);
+          if (error) {
+            setError(null);
+          }
+        }}
+        onBlur={() => {
+          if (draft === propValue) {
+            return;
+          }
+          const parsed = parseTableIdInput(draft);
+          if (!parsed.valid) {
+            setError("Введите десятичный long или hex (0x… или 16 цифр с a–f)");
+            return;
+          }
+          setError(null);
+          onCommit(parsed.value);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.currentTarget.blur();
+          } else if (event.key === "Escape") {
+            setDraft(propValue);
+            setError(null);
+            event.currentTarget.blur();
+          }
+        }}
+      />
+      {error && <span className="error-text">{error}</span>}
+    </>
+  );
+}
+
+interface TableRefEditorProps {
+  book: QuestBook;
+  value: TableRef | null;
+  onCommit: (value: TableRef | null) => void;
+}
+
+function TableRefEditor({ book, value, onCommit }: TableRefEditorProps) {
+  const entries = book.rewardTables
+    .map((table) => ({ table, ref: tableRefFromHexId(table.id) }))
+    .filter(
+      (item): item is { table: QuestBook["rewardTables"][number]; ref: TableRef } =>
+        item.ref !== null,
+    );
+  const currentId = value?.id ?? null;
+  const matched = entries.find((item) => item.ref.id === currentId);
+  const selectValue = matched
+    ? (matched.ref.id ?? matched.ref.raw)
+    : (currentId ?? "");
+  return (
+    <>
+      <label className="quest-field">
+        Таблица наград
+        <select
+          value={selectValue}
+          onChange={(event) => {
+            const next = event.target.value;
+            if (!next) {
+              onCommit(null);
+              return;
+            }
+            const found = entries.find((item) => item.ref.id === next);
+            onCommit(found ? found.ref : { id: next, raw: next });
+          }}
+        >
+          <option value="">— не выбрана —</option>
+          {currentId !== null && !matched && (
+            <option value={currentId}>id {currentId} (нет в книге)</option>
+          )}
+          {entries.map(({ table, ref }) => (
+            <option key={table.id} value={ref.id ?? ref.raw}>
+              {table.filename} · {table.id}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="quest-field">
+        ID таблицы вручную
+        <CommitTableRefInput value={value} onCommit={onCommit} />
+      </label>
+    </>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Inspector
 // ---------------------------------------------------------------------------
@@ -545,7 +655,14 @@ function Inspector({
     const used = collectUsedIds(book);
     const id = generateHexId(used, `reward-new:${quest.id}:${Date.now()}:${Math.random()}`);
     const reward = createReward(id, rewardKind, book.profile);
-    update((current) => ({ ...current, rewards: [...current.rewards, reward] }));
+    const withTable =
+      isTableRewardKind(reward.kind) && book.rewardTables.length > 0
+        ? {
+            ...reward,
+            tableId: tableRefFromHexId(book.rewardTables[0].id),
+          }
+        : reward;
+    update((current) => ({ ...current, rewards: [...current.rewards, withTable] }));
   }
 
   function handleRemoveReward(rewardId: string) {
@@ -1336,6 +1453,176 @@ function TaskEditor({ book, task, onUpdate, onRemove }: TaskEditorProps) {
               </label>
             </div>
           )}
+          {task.kind === "xp" && (
+            <>
+              <label className="quest-field">
+                Значение опыта
+                <CommitIntegerInput
+                  value={task.value ?? ""}
+                  placeholder="1"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({ ...current, value }))
+                  }
+                />
+              </label>
+              <label className="quest-flag">
+                <input
+                  type="checkbox"
+                  checked={Boolean(task.points)}
+                  onChange={(event) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      points: event.target.checked,
+                    }))
+                  }
+                />
+                Начислять очки опыта (points)
+              </label>
+            </>
+          )}
+          {task.kind === "kill" && (
+            <div className="quest-field-row">
+              <label className="quest-field">
+                Сущность
+                <CommitInput
+                  value={task.entity ?? ""}
+                  placeholder="minecraft:zombie"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      entity: value.trim() ? value.trim() : null,
+                    }))
+                  }
+                />
+              </label>
+              <label className="quest-field">
+                Количество убийств
+                <CommitIntegerInput
+                  value={task.value ?? ""}
+                  placeholder="100"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({ ...current, value }))
+                  }
+                />
+              </label>
+            </div>
+          )}
+          {task.kind === "dimension" && (
+            <label className="quest-field">
+              Измерение
+              <CommitInput
+                value={task.dimension ?? ""}
+                placeholder="minecraft:overworld"
+                onCommit={(value) =>
+                  onUpdate((current) => ({
+                    ...current,
+                    dimension: value.trim() ? value.trim() : null,
+                  }))
+                }
+              />
+            </label>
+          )}
+          {task.kind === "stat" && (
+            <div className="quest-field-row">
+              <label className="quest-field">
+                Статистика
+                <CommitInput
+                  value={task.stat ?? ""}
+                  placeholder="minecraft:jump"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      stat: value.trim() ? value.trim() : null,
+                    }))
+                  }
+                />
+              </label>
+              <label className="quest-field">
+                Значение
+                <CommitIntegerInput
+                  value={task.value ?? ""}
+                  placeholder="1"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({ ...current, value }))
+                  }
+                />
+              </label>
+            </div>
+          )}
+          {task.kind === "advancement" && (
+            <div className="quest-field-row">
+              <label className="quest-field">
+                Достижение
+                <CommitInput
+                  value={task.advancement ?? ""}
+                  placeholder="minecraft:story/root"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      advancement: value.trim() ? value.trim() : null,
+                    }))
+                  }
+                />
+              </label>
+              <label className="quest-field">
+                Критерий
+                <CommitInput
+                  value={task.criterion ?? ""}
+                  placeholder="пусто — любой"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      criterion: value.trim() ? value.trim() : null,
+                    }))
+                  }
+                />
+              </label>
+            </div>
+          )}
+          {task.kind === "biome" && (
+            <label className="quest-field">
+              Биом
+              <CommitInput
+                value={task.biome ?? ""}
+                placeholder="minecraft:plains"
+                onCommit={(value) =>
+                  onUpdate((current) => ({
+                    ...current,
+                    biome: value.trim() ? value.trim() : null,
+                  }))
+                }
+              />
+            </label>
+          )}
+          {task.kind === "structure" && (
+            <label className="quest-field">
+              Структура
+              <CommitInput
+                value={task.structure ?? ""}
+                placeholder="minecraft:mineshaft"
+                onCommit={(value) =>
+                  onUpdate((current) => ({
+                    ...current,
+                    structure: value.trim() ? value.trim() : null,
+                  }))
+                }
+              />
+            </label>
+          )}
+          {task.kind === "gamestage" && (
+            <label className="quest-field">
+              Стадия
+              <CommitInput
+                value={task.stage ?? ""}
+                onCommit={(value) =>
+                  onUpdate((current) => ({
+                    ...current,
+                    stage: value.trim() ? value : null,
+                  }))
+                }
+              />
+            </label>
+          )}
           <label className="quest-flag">
             <input
               type="checkbox"
@@ -1460,6 +1747,101 @@ function RewardEditor({ book, reward, onUpdate, onRemove }: RewardEditorProps) {
                 }
               />
             </label>
+          )}
+          {reward.kind === "xp_levels" && (
+            <label className="quest-field">
+              Уровни опыта
+              <CommitIntegerInput
+                value={reward.xpLevels ?? ""}
+                placeholder="1"
+                onCommit={(value) =>
+                  onUpdate((current) => ({ ...current, xpLevels: value }))
+                }
+              />
+            </label>
+          )}
+          {reward.kind === "toast" && (
+            <label className="quest-field">
+              Текст уведомления
+              <CommitInput
+                value={reward.description ?? ""}
+                placeholder="Текст всплывающего уведомления"
+                onCommit={(value) =>
+                  onUpdate((current) => ({
+                    ...current,
+                    description: value.trim() ? value : null,
+                  }))
+                }
+              />
+            </label>
+          )}
+          {reward.kind === "gamestage" && (
+            <>
+              <label className="quest-field">
+                Стадия
+                <CommitInput
+                  value={reward.stage ?? ""}
+                  onCommit={(value) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      stage: value.trim() ? value : null,
+                    }))
+                  }
+                />
+              </label>
+              <label className="quest-flag">
+                <input
+                  type="checkbox"
+                  checked={Boolean(reward.stageRemove)}
+                  onChange={(event) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      stageRemove: event.target.checked ? true : null,
+                    }))
+                  }
+                />
+                Удалить стадию
+              </label>
+            </>
+          )}
+          {reward.kind === "advancement" && (
+            <div className="quest-field-row">
+              <label className="quest-field">
+                Достижение
+                <CommitInput
+                  value={reward.advancement ?? ""}
+                  placeholder="minecraft:story/root"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      advancement: value.trim() ? value.trim() : null,
+                    }))
+                  }
+                />
+              </label>
+              <label className="quest-field">
+                Критерий
+                <CommitInput
+                  value={reward.criterion ?? ""}
+                  placeholder="пусто — любой"
+                  onCommit={(value) =>
+                    onUpdate((current) => ({
+                      ...current,
+                      criterion: value.trim() ? value.trim() : null,
+                    }))
+                  }
+                />
+              </label>
+            </div>
+          )}
+          {isTableRewardKind(reward.kind) && (
+            <TableRefEditor
+              book={book}
+              value={reward.tableId}
+              onCommit={(tableId) =>
+                onUpdate((current) => ({ ...current, tableId }))
+              }
+            />
           )}
         </>
       )}

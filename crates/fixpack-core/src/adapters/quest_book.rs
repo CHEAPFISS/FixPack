@@ -1752,11 +1752,62 @@ fn map_quest_task(entries: &[CompoundEntry], ctx: &MapCtx) -> Result<QuestTask, 
     } else {
         None
     };
+    let mut value = None;
+    let mut points = None;
+    let mut entity = None;
+    let mut dimension = None;
+    let mut stat = None;
+    let mut advancement = None;
+    let mut criterion = None;
+    let mut biome = None;
+    let mut structure = None;
+    let mut stage = None;
+    match &kind {
+        QuestTaskKind::Xp => {
+            value = parse_opt_i64(entries, "value")?;
+            points = parse_opt_bool(entries, "points")?;
+        }
+        QuestTaskKind::Kill => {
+            entity = parse_opt_string(entries, "entity")?;
+            value = parse_opt_i64(entries, "value")?;
+        }
+        QuestTaskKind::Dimension => {
+            dimension = parse_opt_string(entries, "dimension")?;
+        }
+        QuestTaskKind::Stat => {
+            stat = parse_opt_string(entries, "stat")?;
+            value = parse_opt_i64(entries, "value")?;
+        }
+        QuestTaskKind::Advancement => {
+            advancement = parse_opt_string(entries, "advancement")?;
+            criterion = parse_opt_string(entries, "criterion")?;
+        }
+        QuestTaskKind::Biome => {
+            biome = parse_opt_string(entries, "biome")?;
+        }
+        QuestTaskKind::Structure => {
+            structure = parse_opt_string(entries, "structure")?;
+        }
+        QuestTaskKind::Gamestage => {
+            stage = parse_opt_string(entries, "stage")?;
+        }
+        _ => {}
+    }
     Ok(QuestTask {
         id,
         kind,
         optional_task,
         item,
+        value,
+        points,
+        entity,
+        dimension,
+        stat,
+        advancement,
+        criterion,
+        biome,
+        structure,
+        stage,
         raw: raw_compound_from_entries(entries),
     })
 }
@@ -1772,6 +1823,29 @@ fn map_quest_reward(
         _ if default_item_type => QuestRewardKind::Item,
         _ => QuestRewardKind::Unknown(String::new()),
     };
+    let mut xp_levels = None;
+    let mut description = None;
+    let mut stage = None;
+    let mut stage_remove = None;
+    let mut advancement = None;
+    let mut criterion = None;
+    match &kind {
+        QuestRewardKind::XpLevels => {
+            xp_levels = parse_opt_i64(entries, "xp_levels")?;
+        }
+        QuestRewardKind::Toast => {
+            description = parse_opt_string(entries, "description")?;
+        }
+        QuestRewardKind::Gamestage => {
+            stage = parse_opt_string(entries, "stage")?;
+            stage_remove = parse_opt_bool(entries, "remove")?;
+        }
+        QuestRewardKind::Advancement => {
+            advancement = parse_opt_string(entries, "advancement")?;
+            criterion = parse_opt_string(entries, "criterion")?;
+        }
+        _ => {}
+    }
     Ok(QuestReward {
         id,
         kind,
@@ -1787,6 +1861,12 @@ fn map_quest_reward(
         exclude_from_claim_all: parse_opt_bool(entries, "exclude_from_claim_all")?,
         ignore_reward_blocking: parse_opt_bool(entries, "ignore_reward_blocking")?,
         disable_reward_screen_blur: parse_opt_bool(entries, "disable_reward_screen_blur")?,
+        xp_levels,
+        description,
+        stage,
+        stage_remove,
+        advancement,
+        criterion,
         raw: raw_compound_from_entries(entries),
     })
 }
@@ -2265,6 +2345,23 @@ fn build_quest_reward(reward: &QuestReward) -> SnbtValue {
         reward.ignore_reward_blocking,
         reward.disable_reward_screen_blur,
     ));
+    match &reward.kind {
+        QuestRewardKind::XpLevels => {
+            updates.push(("xp_levels", opt_int_or_long_snbt(reward.xp_levels)));
+        }
+        QuestRewardKind::Toast => {
+            updates.push(("description", opt_string_snbt(&reward.description)));
+        }
+        QuestRewardKind::Gamestage => {
+            updates.push(("stage", opt_string_snbt(&reward.stage)));
+            updates.push(("remove", opt_bool_snbt(reward.stage_remove)));
+        }
+        QuestRewardKind::Advancement => {
+            updates.push(("advancement", opt_string_snbt(&reward.advancement)));
+            updates.push(("criterion", opt_string_snbt(&reward.criterion)));
+        }
+        _ => {}
+    }
     SnbtValue::Compound(merge_compound(&reward.raw, &updates))
 }
 
@@ -2324,6 +2421,37 @@ fn build_quest_task(task: &QuestTask) -> SnbtValue {
                 updates.push((key, None));
             }
         }
+    }
+    match &task.kind {
+        QuestTaskKind::Xp => {
+            updates.push(("value", opt_long_snbt(task.value)));
+            updates.push(("points", opt_bool_snbt(task.points)));
+        }
+        QuestTaskKind::Kill => {
+            updates.push(("entity", opt_string_snbt(&task.entity)));
+            updates.push(("value", opt_long_snbt(task.value)));
+        }
+        QuestTaskKind::Dimension => {
+            updates.push(("dimension", opt_string_snbt(&task.dimension)));
+        }
+        QuestTaskKind::Stat => {
+            updates.push(("stat", opt_string_snbt(&task.stat)));
+            updates.push(("value", opt_int_or_long_snbt(task.value)));
+        }
+        QuestTaskKind::Advancement => {
+            updates.push(("advancement", opt_string_snbt(&task.advancement)));
+            updates.push(("criterion", opt_string_snbt(&task.criterion)));
+        }
+        QuestTaskKind::Biome => {
+            updates.push(("biome", opt_string_snbt(&task.biome)));
+        }
+        QuestTaskKind::Structure => {
+            updates.push(("structure", opt_string_snbt(&task.structure)));
+        }
+        QuestTaskKind::Gamestage => {
+            updates.push(("stage", opt_string_snbt(&task.stage)));
+        }
+        _ => {}
     }
     SnbtValue::Compound(merge_compound(&task.raw, &updates))
 }

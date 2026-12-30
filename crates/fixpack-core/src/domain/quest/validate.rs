@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use super::reward_table::RewardTableEntry;
 use super::{
     Chapter, HexId, ItemStackValue, LangValue, Quest, QuestBook, QuestRef, QuestReward,
-    QuestRewardKind, QuestTask, QuestText,
+    QuestRewardKind, QuestTask, QuestTaskKind, QuestText,
 };
 use crate::domain::items::ItemIndexView;
 
@@ -67,6 +67,7 @@ pub enum QuestIssueKind {
     MissingItem,
     DuplicateTitle,
     MissingDescription,
+    MissingRequiredField,
     OverlappingCoordinates,
     /// Ошибка чтения индекса предметов (проверки по предметам пропущены).
     IndexError,
@@ -88,6 +89,7 @@ impl QuestIssueKind {
             QuestIssueKind::MissingItem => "Предмет отсутствует в индексе",
             QuestIssueKind::DuplicateTitle => "Дублирующийся заголовок",
             QuestIssueKind::MissingDescription => "Нет описания",
+            QuestIssueKind::MissingRequiredField => "Нет обязательного поля",
             QuestIssueKind::OverlappingCoordinates => "Наложение координат",
             QuestIssueKind::IndexError => "Ошибка индекса",
         }
@@ -129,6 +131,8 @@ pub fn validate_book(book: &QuestBook, index: Option<&ItemIndexView>) -> Vec<Que
     validate_duplicate_ids(book, &mut issues);
 
     validate_chapter_references(book, &group_ids, &quest_index_by_id, &mut issues);
+
+    validate_required_task_reward_fields(&quest_entries, &mut issues);
 
     // --- Ссылки зависимостей, самоссылки и граф зависимостей ---
     let mut dependency_edges: Vec<Vec<usize>> = vec![Vec::new(); quest_count];
@@ -608,6 +612,133 @@ fn validate_chapter_references(
                     ),
                     Some(chapter),
                     None,
+                );
+            }
+        }
+    }
+}
+
+fn is_blank(value: &Option<String>) -> bool {
+    value.as_deref().map(str::trim).unwrap_or("").is_empty()
+}
+
+/// Обязательные поля типов задач/наград: в FTB Quests (ветка main, JSON5)
+/// читаются через `orElseThrow`, а в 1.20.x/1.21.x эквивалентные поля без
+/// значения дают пустые/битые Identifier или неполный объект.
+fn missing_required_task_fields(task: &QuestTask) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    match &task.kind {
+        QuestTaskKind::Xp => {
+            if task.value.is_none() {
+                missing.push("value");
+            }
+            if task.points.is_none() {
+                missing.push("points");
+            }
+        }
+        QuestTaskKind::Dimension => {
+            if is_blank(&task.dimension) {
+                missing.push("dimension");
+            }
+        }
+        QuestTaskKind::Stat => {
+            if is_blank(&task.stat) {
+                missing.push("stat");
+            }
+            if task.value.is_none() {
+                missing.push("value");
+            }
+        }
+        QuestTaskKind::Advancement => {
+            if is_blank(&task.advancement) {
+                missing.push("advancement");
+            }
+            if task.criterion.is_none() {
+                missing.push("criterion");
+            }
+        }
+        QuestTaskKind::Biome => {
+            if task.biome.is_none() {
+                missing.push("biome");
+            }
+        }
+        QuestTaskKind::Structure => {
+            if task.structure.is_none() {
+                missing.push("structure");
+            }
+        }
+        QuestTaskKind::Gamestage => {
+            if task.stage.is_none() {
+                missing.push("stage");
+            }
+        }
+        _ => {}
+    }
+    missing
+}
+
+fn missing_required_reward_fields(reward: &QuestReward) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    match &reward.kind {
+        QuestRewardKind::Toast => {
+            if reward.description.is_none() {
+                missing.push("description");
+            }
+        }
+        QuestRewardKind::Gamestage => {
+            if reward.stage.is_none() {
+                missing.push("stage");
+            }
+        }
+        QuestRewardKind::Advancement => {
+            if is_blank(&reward.advancement) {
+                missing.push("advancement");
+            }
+            if reward.criterion.is_none() {
+                missing.push("criterion");
+            }
+        }
+        _ => {}
+    }
+    missing
+}
+
+fn validate_required_task_reward_fields(
+    quest_entries: &[QuestEntry<'_>],
+    issues: &mut Vec<QuestIssue>,
+) {
+    for entry in quest_entries {
+        for task in &entry.quest.tasks {
+            for field in missing_required_task_fields(task) {
+                push_quest_issue(
+                    issues,
+                    QuestSeverity::Error,
+                    QuestIssueKind::MissingRequiredField,
+                    format!(
+                        "{} квеста {} не содержит обязательного поля «{}».",
+                        task_label(task),
+                        quest_label(entry.quest),
+                        field
+                    ),
+                    entry.chapter,
+                    Some(entry.quest),
+                );
+            }
+        }
+        for reward in &entry.quest.rewards {
+            for field in missing_required_reward_fields(reward) {
+                push_quest_issue(
+                    issues,
+                    QuestSeverity::Error,
+                    QuestIssueKind::MissingRequiredField,
+                    format!(
+                        "{} квеста {} не содержит обязательного поля «{}».",
+                        reward_label(reward),
+                        quest_label(entry.quest),
+                        field
+                    ),
+                    entry.chapter,
+                    Some(entry.quest),
                 );
             }
         }
@@ -1144,6 +1275,62 @@ mod tests {
                 match_components: None,
                 task_screen_only: None,
             }),
+            value: None,
+            points: None,
+            entity: None,
+            dimension: None,
+            stat: None,
+            advancement: None,
+            criterion: None,
+            biome: None,
+            structure: None,
+            stage: None,
+            raw: RawCompound::new(),
+        }
+    }
+
+    fn blank_task(id: u64, kind: QuestTaskKind) -> QuestTask {
+        QuestTask {
+            id: hex(id),
+            kind,
+            optional_task: None,
+            item: None,
+            value: None,
+            points: None,
+            entity: None,
+            dimension: None,
+            stat: None,
+            advancement: None,
+            criterion: None,
+            biome: None,
+            structure: None,
+            stage: None,
+            raw: RawCompound::new(),
+        }
+    }
+
+    fn blank_reward(id: u64, kind: QuestRewardKind) -> QuestReward {
+        QuestReward {
+            id: hex(id),
+            kind,
+            item: None,
+            count: None,
+            random_bonus: None,
+            xp: None,
+            table_id: None,
+            command: None,
+            weight: None,
+            team_reward: None,
+            auto: None,
+            exclude_from_claim_all: None,
+            ignore_reward_blocking: None,
+            disable_reward_screen_blur: None,
+            xp_levels: None,
+            description: None,
+            stage: None,
+            stage_remove: None,
+            advancement: None,
+            criterion: None,
             raw: RawCompound::new(),
         }
     }
@@ -1164,6 +1351,12 @@ mod tests {
             exclude_from_claim_all: None,
             ignore_reward_blocking: None,
             disable_reward_screen_blur: None,
+            xp_levels: None,
+            description: None,
+            stage: None,
+            stage_remove: None,
+            advancement: None,
+            criterion: None,
             raw: RawCompound::new(),
         }
     }
@@ -1868,6 +2061,165 @@ mod tests {
         assert!(!issues
             .iter()
             .any(|issue| issue.kind == QuestIssueKind::OverlappingCoordinates));
+    }
+
+    #[test]
+    fn missing_required_task_fields_are_errors() {
+        let cases: Vec<(QuestTask, &str)> = vec![
+            (blank_task(0x4001, QuestTaskKind::Xp), "value"),
+            (
+                {
+                    let mut task = blank_task(0x4001, QuestTaskKind::Xp);
+                    task.value = Some(1);
+                    task
+                },
+                "points",
+            ),
+            (blank_task(0x4001, QuestTaskKind::Dimension), "dimension"),
+            (
+                {
+                    let mut task = blank_task(0x4001, QuestTaskKind::Dimension);
+                    task.dimension = Some("  ".to_string());
+                    task
+                },
+                "dimension",
+            ),
+            (blank_task(0x4001, QuestTaskKind::Stat), "stat"),
+            (
+                {
+                    let mut task = blank_task(0x4001, QuestTaskKind::Stat);
+                    task.stat = Some("minecraft:jump".to_string());
+                    task
+                },
+                "value",
+            ),
+            (
+                blank_task(0x4001, QuestTaskKind::Advancement),
+                "advancement",
+            ),
+            (
+                {
+                    let mut task = blank_task(0x4001, QuestTaskKind::Advancement);
+                    task.advancement = Some("minecraft:story/root".to_string());
+                    task
+                },
+                "criterion",
+            ),
+            (blank_task(0x4001, QuestTaskKind::Biome), "biome"),
+            (blank_task(0x4001, QuestTaskKind::Structure), "structure"),
+            (blank_task(0x4001, QuestTaskKind::Gamestage), "stage"),
+        ];
+        for (task, field) in cases {
+            let mut book = valid_book();
+            book.chapters[0].quests[0].tasks = vec![task];
+            let issues = validate_book(&book, None);
+            let issue = issues
+                .iter()
+                .find(|issue| {
+                    issue.kind == QuestIssueKind::MissingRequiredField
+                        && issue.message.contains(field)
+                })
+                .unwrap_or_else(|| panic!("no missing field {field} in {issues:?}"));
+            assert_eq!(issue.severity, QuestSeverity::Error);
+            assert_eq!(issue.quest_id, Some(hex(0x3001)));
+            assert_eq!(issue.chapter_id, Some(hex(0x2000)));
+        }
+    }
+
+    #[test]
+    fn missing_required_reward_fields_are_errors() {
+        let cases: Vec<(QuestReward, &str)> = vec![
+            (blank_reward(0x4101, QuestRewardKind::Toast), "description"),
+            (blank_reward(0x4101, QuestRewardKind::Gamestage), "stage"),
+            (
+                blank_reward(0x4101, QuestRewardKind::Advancement),
+                "advancement",
+            ),
+            (
+                {
+                    let mut reward = blank_reward(0x4101, QuestRewardKind::Advancement);
+                    reward.advancement = Some(" ".to_string());
+                    reward
+                },
+                "advancement",
+            ),
+            (
+                {
+                    let mut reward = blank_reward(0x4101, QuestRewardKind::Advancement);
+                    reward.advancement = Some("minecraft:story/root".to_string());
+                    reward
+                },
+                "criterion",
+            ),
+        ];
+        for (reward, field) in cases {
+            let mut book = valid_book();
+            book.chapters[0].quests[0].rewards = vec![reward];
+            let issues = validate_book(&book, None);
+            let issue = issues
+                .iter()
+                .find(|issue| {
+                    issue.kind == QuestIssueKind::MissingRequiredField
+                        && issue.message.contains(field)
+                })
+                .unwrap_or_else(|| panic!("no missing field {field} in {issues:?}"));
+            assert_eq!(issue.severity, QuestSeverity::Error);
+            assert_eq!(issue.quest_id, Some(hex(0x3001)));
+            assert_eq!(issue.chapter_id, Some(hex(0x2000)));
+        }
+    }
+
+    #[test]
+    fn required_fields_present_and_optional_fields_are_clean() {
+        let mut book = valid_book();
+        let mut xp = blank_task(0x4001, QuestTaskKind::Xp);
+        xp.value = Some(1);
+        xp.points = Some(false);
+        let mut dimension = blank_task(0x4002, QuestTaskKind::Dimension);
+        dimension.dimension = Some("minecraft:overworld".to_string());
+        let mut stat = blank_task(0x4003, QuestTaskKind::Stat);
+        stat.stat = Some("minecraft:jump".to_string());
+        stat.value = Some(1);
+        let mut adv = blank_task(0x4004, QuestTaskKind::Advancement);
+        adv.advancement = Some("minecraft:story/root".to_string());
+        adv.criterion = Some(String::new());
+        let mut biome = blank_task(0x4005, QuestTaskKind::Biome);
+        biome.biome = Some("minecraft:plains".to_string());
+        let mut structure = blank_task(0x4006, QuestTaskKind::Structure);
+        structure.structure = Some("minecraft:mineshaft".to_string());
+        let mut gamestage = blank_task(0x4007, QuestTaskKind::Gamestage);
+        gamestage.stage = Some(String::new());
+        // Не обязательные поля: kill/command/xp_levels/table-награды.
+        let kill = blank_task(0x4008, QuestTaskKind::Kill);
+        book.chapters[0].quests[0].tasks =
+            vec![xp, dimension, stat, adv, biome, structure, gamestage, kill];
+
+        let mut toast = blank_reward(0x4101, QuestRewardKind::Toast);
+        toast.description = Some(String::new());
+        let mut gamestage_reward = blank_reward(0x4102, QuestRewardKind::Gamestage);
+        gamestage_reward.stage = Some(String::new());
+        let mut adv_reward = blank_reward(0x4103, QuestRewardKind::Advancement);
+        adv_reward.advancement = Some("minecraft:story/root".to_string());
+        adv_reward.criterion = Some(String::new());
+        let xp_levels = blank_reward(0x4104, QuestRewardKind::XpLevels);
+        let command = blank_reward(0x4105, QuestRewardKind::Command);
+        let random = blank_reward(0x4106, QuestRewardKind::Random);
+        book.chapters[0].quests[0].rewards = vec![
+            toast,
+            gamestage_reward,
+            adv_reward,
+            xp_levels,
+            command,
+            random,
+        ];
+
+        let issues = validate_book(&book, None);
+        assert!(
+            !issues
+                .iter()
+                .any(|issue| issue.kind == QuestIssueKind::MissingRequiredField),
+            "{issues:?}"
+        );
     }
 
     #[test]
