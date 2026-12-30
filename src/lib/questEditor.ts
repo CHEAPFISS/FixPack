@@ -208,6 +208,45 @@ export function updateQuest(
   }));
 }
 
+/** Moves a quest (with its id, raw node and dependencies) to another chapter.
+ * Chapter-local `questLinks` stay in their chapter. Returns the same book when
+ * the move is a no-op or invalid. */
+export function moveQuest(
+  book: QuestBook,
+  questId: string,
+  targetChapterId: string,
+): QuestBook {
+  const source = book.chapters.find((chapter) =>
+    chapter.quests.some((quest) => quest.id === questId),
+  );
+  if (!source || source.id === targetChapterId) {
+    return book;
+  }
+  const target = book.chapters.find((chapter) => chapter.id === targetChapterId);
+  if (!target || target.quests.some((quest) => quest.id === questId)) {
+    return book;
+  }
+  const quest = source.quests.find((item) => item.id === questId);
+  if (!quest) {
+    return book;
+  }
+  return {
+    ...book,
+    chapters: book.chapters.map((chapter) => {
+      if (chapter.id === source.id) {
+        return {
+          ...chapter,
+          quests: chapter.quests.filter((item) => item.id !== questId),
+        };
+      }
+      if (chapter.id === target.id) {
+        return { ...chapter, quests: [...chapter.quests, quest] };
+      }
+      return chapter;
+    }),
+  };
+}
+
 export function updateTask(quest: Quest, taskId: string, updater: (task: QuestTask) => QuestTask): Quest {
   return {
     ...quest,

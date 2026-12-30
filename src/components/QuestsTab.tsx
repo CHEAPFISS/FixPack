@@ -49,6 +49,7 @@ import {
   isUnknownRewardKind,
   isUnknownTaskKind,
   itemIdOf,
+  moveQuest,
   nextChapterOrderIndex,
   questDisplayTitle,
   questEditorReducer,
@@ -442,13 +443,26 @@ interface InspectorProps {
   quest: Quest;
   readOnly: boolean;
   onChange: (nextBook: QuestBook) => void;
+  onMoveQuest: (questId: string, targetChapterId: string) => void;
 }
 
-function Inspector({ book, chapter, quest, readOnly, onChange }: InspectorProps) {
+function Inspector({
+  book,
+  chapter,
+  quest,
+  readOnly,
+  onChange,
+  onMoveQuest,
+}: InspectorProps) {
   const [taskKind, setTaskKind] = useState<BasicTaskKind>("item");
   const [rewardKind, setRewardKind] = useState<BasicRewardKind>("item");
   const [depQuery, setDepQuery] = useState("");
   const [depChoice, setDepChoice] = useState("");
+  const [moveTargetId, setMoveTargetId] = useState("");
+  const moveTargets = book.chapters.filter((item) => item.id !== chapter.id);
+  const selectedMoveTarget = moveTargets.some((item) => item.id === moveTargetId)
+    ? moveTargetId
+    : (moveTargets[0]?.id ?? "");
 
   const update = (updater: (current: Quest) => Quest) =>
     onChange(updateQuest(book, chapter.id, quest.id, updater));
@@ -596,6 +610,35 @@ function Inspector({ book, chapter, quest, readOnly, onChange }: InspectorProps)
             />
           </label>
         </section>
+
+        {moveTargets.length > 0 && (
+          <section className="quest-section">
+            <h4>Перемещение в другую главу</h4>
+            <label className="quest-field">
+              Целевая глава
+              <select
+                value={selectedMoveTarget}
+                onChange={(event) => setMoveTargetId(event.target.value)}
+              >
+                {moveTargets.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {chapterDisplayTitle(book, item)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="quest-add-row">
+              <button
+                type="button"
+                className="btn"
+                disabled={!selectedMoveTarget}
+                onClick={() => onMoveQuest(quest.id, selectedMoveTarget)}
+              >
+                Переместить в главу
+              </button>
+            </div>
+          </section>
+        )}
 
         <section className="quest-section">
           <h4>Координаты и размер</h4>
@@ -1656,6 +1699,18 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
     }
   }
 
+  function handleMoveQuest(questId: string, targetChapterId: string) {
+    if (!book) {
+      return;
+    }
+    const next = moveQuest(book, questId, targetChapterId);
+    if (next === book) {
+      return;
+    }
+    commit(next);
+    handleSelectChapter(targetChapterId, questId);
+  }
+
   function handleAddQuest() {
     if (!book || !chapter) {
       return;
@@ -2397,6 +2452,7 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
             quest={selectedQuest}
             readOnly={readOnly}
             onChange={commit}
+            onMoveQuest={handleMoveQuest}
           />
         ) : chapter && selectedQuestIds.length === 0 ? (
           <ChapterInspector

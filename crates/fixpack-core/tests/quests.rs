@@ -67,6 +67,88 @@ fn empty_chapter(id: &str, filename: &str, group: &str) -> Chapter {
     }
 }
 
+const MOVE_SOURCE_120: &str = r#"{
+	id: "2000000000000001"
+	group: ""
+	order_index: 0
+	filename: "source"
+	title: "Source Chapter"
+	// chapter comment stays
+	quests: [
+		// before first quest
+		{
+			id: "3000000000000001"
+			x: 0.0d
+			y: 0.0d
+			title: "Wanderer"
+			// wanderer comment
+			unknown_wanderer: "keep"
+			dependencies: ["3000000000000003"]
+			tasks: []
+			rewards: []
+		}
+		// between quests
+		{
+			id: "3000000000000003"
+			x: 1.0d
+			y: 0.0d
+			title: "Anchor"
+			// anchor comment
+			tasks: []
+			rewards: []
+		}
+		// after quests
+	]
+	quest_links: []
+}
+"#;
+
+const MOVE_TARGET_120: &str = r#"{
+	id: "2000000000000002"
+	group: ""
+	order_index: 1
+	filename: "target"
+	title: "Target Chapter"
+	// target chapter comment
+	quests: []
+	quest_links: []
+}
+"#;
+
+fn write_move_fixture(inst: &Path) {
+    let dir = quests_dir(inst);
+    write_file(&dir, "data.snbt", DATA_120);
+    write_file(&dir, "chapters/source.snbt", MOVE_SOURCE_120);
+    write_file(&dir, "chapters/target.snbt", MOVE_TARGET_120);
+}
+
+fn move_quest_in_book(
+    book: &fixpack_core::domain::quest::QuestBook,
+    quest_id: &str,
+    target_filename: &str,
+) -> fixpack_core::domain::quest::QuestBook {
+    let mut book = book.clone();
+    let quest_id = HexId::parse(quest_id).unwrap();
+    let source_index = book
+        .chapters
+        .iter()
+        .position(|chapter| chapter.quests.iter().any(|quest| quest.id == quest_id))
+        .expect("source chapter");
+    let quest_index = book.chapters[source_index]
+        .quests
+        .iter()
+        .position(|quest| quest.id == quest_id)
+        .expect("quest");
+    let quest = book.chapters[source_index].quests.remove(quest_index);
+    let target_index = book
+        .chapters
+        .iter()
+        .position(|chapter| chapter.filename == target_filename)
+        .expect("target chapter");
+    book.chapters[target_index].quests.push(quest);
+    book
+}
+
 const DATA_120: &str = r#"{
 	version: 13
 	default_reward_team: true
@@ -878,6 +960,187 @@ fn group_create_rename_and_delete_preserve_comments() {
         chapter_text.contains("unknown_second: 1b"),
         "{chapter_text}"
     );
+}
+
+#[test]
+fn move_quest_between_chapters_updates_both_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let inst = make_instance(temp.path(), "MoveQuest", "1.20.1");
+    write_move_fixture(&inst);
+    let dir = quests_dir(&inst);
+    let loaded = load_quest_book(&inst).unwrap();
+    let before_data = read_file(&dir, "data.snbt");
+    let before_groups_absent = !dir.join("chapter_groups.snbt").exists();
+    let book = move_quest_in_book(&loaded.book, "3000000000000001", "target");
+
+    let snapshots = &loaded.metadata.file_snapshots;
+    let preview = preview_quest_book_save(&inst, &book, snapshots).unwrap();
+    assert_eq!(
+        preview.changed_files,
+        vec!["chapters/source.snbt", "chapters/target.snbt"]
+    );
+    assert!(preview.added_files.is_empty(), "{preview:?}");
+    assert!(preview.removed_files.is_empty(), "{preview:?}");
+    assert!(preview.conflicts.is_empty(), "{preview:?}");
+
+    let saved = save_quest_book(&inst, &book, snapshots).unwrap();
+    assert_eq!(
+        saved.changed_files,
+        vec!["chapters/source.snbt", "chapters/target.snbt"]
+    );
+    assert!(saved.removed_files.is_empty());
+    assert!(saved.backup_path.is_some());
+
+    let source_text = read_file(&dir, "chapters/source.snbt");
+    assert!(!source_text.contains("Wanderer"), "{source_text}");
+    assert!(!source_text.contains("unknown_wanderer"), "{source_text}");
+    assert!(source_text.contains("Anchor"), "{source_text}");
+    assert!(
+        source_text.contains("// chapter comment stays"),
+        "{source_text}"
+    );
+    assert!(
+        source_text.contains("// before first quest"),
+        "{source_text}"
+    );
+    assert!(source_text.contains("// between quests"), "{source_text}");
+    assert!(source_text.contains("// after quests"), "{source_text}");
+    assert!(source_text.contains("// anchor comment"), "{source_text}");
+    assert!(source_text.contains("quest_links: []"), "{source_text}");
+
+    let target_text = read_file(&dir, "chapters/target.snbt");
+    assert!(target_text.contains("Wanderer"), "{target_text}");
+    assert!(target_text.contains("// wanderer comment"), "{target_text}");
+    assert!(
+        target_text.contains("unknown_wanderer: \"keep\""),
+        "{target_text}"
+    );
+    assert!(
+        target_text.contains("// target chapter comment"),
+        "{target_text}"
+    );
+    assert_eq!(read_file(&dir, "data.snbt"), before_data);
+    assert_eq!(
+        !dir.join("chapter_groups.snbt").exists(),
+        before_groups_absent
+    );
+
+    let reimported = saved.reimported.book;
+    let source = reimported
+        .chapters
+        .iter()
+        .find(|chapter| chapter.filename == "source")
+        .expect("source chapter");
+    assert_eq!(source.quests.len(), 1);
+    assert_eq!(
+        source.quests[0].id,
+        HexId::parse("3000000000000003").unwrap()
+    );
+    assert_eq!(source.quests[0].title, Some(QuestText::line("Anchor")));
+    let target = reimported
+        .chapters
+        .iter()
+        .find(|chapter| chapter.filename == "target")
+        .expect("target chapter");
+    assert_eq!(target.quests.len(), 1);
+    assert_eq!(
+        target.quests[0].id,
+        HexId::parse("3000000000000001").unwrap()
+    );
+    assert_eq!(target.quests[0].title, Some(QuestText::line("Wanderer")));
+    assert!(target.quests[0].raw.entries.iter().any(|entry| matches!(
+        entry,
+        fixpack_core::domain::quest::RawEntry::Comment(text) if text == "// wanderer comment"
+    )));
+}
+
+#[test]
+fn moved_quest_keeps_dependency_on_other_chapter_quest() {
+    let temp = tempfile::tempdir().unwrap();
+    let inst = make_instance(temp.path(), "MoveQuestDeps", "1.20.1");
+    write_move_fixture(&inst);
+    let dir = quests_dir(&inst);
+    let loaded = load_quest_book(&inst).unwrap();
+    let book = move_quest_in_book(&loaded.book, "3000000000000001", "target");
+
+    let saved = save_quest_book(&inst, &book, &loaded.metadata.file_snapshots).unwrap();
+    let target = saved
+        .reimported
+        .book
+        .chapters
+        .iter()
+        .find(|chapter| chapter.filename == "target")
+        .expect("target chapter");
+    let moved = &target.quests[0];
+    assert_eq!(moved.id, HexId::parse("3000000000000001").unwrap());
+    assert_eq!(moved.dependencies.len(), 1);
+    assert_eq!(moved.dependencies[0].raw, "3000000000000003");
+    assert_eq!(
+        moved.dependencies[0].target,
+        Some(HexId::parse("3000000000000003").unwrap())
+    );
+    let target_text = read_file(&dir, "chapters/target.snbt");
+    assert!(target_text.contains("dependencies"), "{target_text}");
+    assert!(target_text.contains("3000000000000003"), "{target_text}");
+    assert!(
+        saved
+            .issues
+            .iter()
+            .all(|issue| issue.kind != QuestIssueKind::BrokenReference),
+        "{:?}",
+        saved.issues
+    );
+}
+
+#[test]
+fn move_quest_conflicts_on_external_chapter_edit() {
+    for edited_file in ["source.snbt", "target.snbt"] {
+        let temp = tempfile::tempdir().unwrap();
+        let inst = make_instance(temp.path(), "MoveConflict", "1.20.1");
+        write_move_fixture(&inst);
+        let dir = quests_dir(&inst);
+        let loaded = load_quest_book(&inst).unwrap();
+        let book = move_quest_in_book(&loaded.book, "3000000000000001", "target");
+
+        let original = read_file(&dir, &format!("chapters/{edited_file}"));
+        let external = original.replace("Chapter", "External Chapter");
+        assert_ne!(external, original);
+        fs::write(dir.join("chapters").join(edited_file), &external).unwrap();
+
+        let snapshots = &loaded.metadata.file_snapshots;
+        let preview = preview_quest_book_save(&inst, &book, snapshots).unwrap();
+        assert!(!preview.conflicts.is_empty(), "{preview:?}");
+        assert!(
+            preview
+                .conflicts
+                .iter()
+                .any(|message| message.contains(edited_file)),
+            "{preview:?}"
+        );
+        assert!(matches!(
+            save_quest_book(&inst, &book, snapshots),
+            Err(ImportError::QuestBookConflict(_))
+        ));
+        assert_eq!(
+            read_file(&dir, &format!("chapters/{edited_file}")),
+            external
+        );
+        let other_file = if edited_file == "source.snbt" {
+            "target.snbt"
+        } else {
+            "source.snbt"
+        };
+        let other_original = if other_file == "source.snbt" {
+            MOVE_SOURCE_120
+        } else {
+            MOVE_TARGET_120
+        };
+        assert_eq!(
+            read_file(&dir, &format!("chapters/{other_file}")),
+            other_original
+        );
+        assert!(list_quest_backups(&inst).unwrap().is_empty());
+    }
 }
 
 #[test]
