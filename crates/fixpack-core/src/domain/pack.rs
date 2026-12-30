@@ -96,6 +96,32 @@ pub struct CurseForgeManifest {
     pub files: Vec<CurseForgeFile>,
 }
 
+/// Per-file outcome of the Modrinth download stage (M4.2a).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum FileDownloadOutcome {
+    Downloaded { path: String, bytes: u64 },
+    Cached { path: String },
+    SkippedUnsupported { path: String },
+    Failed { path: String, reason: String },
+    Cancelled { path: String },
+}
+
+/// Result of downloading Modrinth pack files into the local cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModrinthDownloadReport {
+    pub pack_name: String,
+    pub pack_version: String,
+    pub files: Vec<FileDownloadOutcome>,
+    pub downloaded: usize,
+    pub cached: usize,
+    pub skipped_unsupported: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    pub total: usize,
+}
+
 /// Detected pack info shown in the header; `loader_version` and
 /// `minecraft_version` come from `mmc-pack.json` when available.
 #[derive(Debug, Clone, Serialize)]

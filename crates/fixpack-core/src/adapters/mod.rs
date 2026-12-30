@@ -2,6 +2,7 @@
 //! has its own error enum; `application` maps them to user-facing errors.
 
 pub mod client_config;
+pub mod download;
 pub mod fabric;
 pub mod fingerprint;
 pub mod index;

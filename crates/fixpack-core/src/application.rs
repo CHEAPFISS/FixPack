@@ -2,13 +2,19 @@
 //! `fixpack-index.json`, apply stored AI/user decisions and save new ones.
 //! Orchestration only; rules live in `domain`.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use thiserror::Error;
 
 use crate::adapters::client_config;
+use crate::adapters::download::{
+    self, DownloadError, DownloadProgress, Fetch, ReqwestFetch, TaskOutcome,
+};
 use crate::adapters::index::{self, IndexLoadError};
 use crate::adapters::pack::{self, PackLoadError};
+use crate::adapters::pack_archive::{self, PackArchiveError};
 use crate::adapters::quest_book as quest_book_adapter;
 use crate::adapters::review::{self, ReviewError};
 use crate::adapters::spark as spark_adapter;
@@ -21,7 +27,9 @@ use crate::domain::overlap_review::{
     apply_manual_decisions, apply_review, candidate_exists, index_candidate_id, reapply_review,
     rule_candidate_id, OverlapReview, ReviewEntry, ReviewVerdict, SuggestedPair,
 };
-use crate::domain::pack::PackInfo;
+use crate::domain::pack::{
+    FileDownloadOutcome, ModrinthDownloadReport, ModrinthEnvSupport, ModrinthManifest, PackInfo,
+};
 use crate::domain::performance::{analyze_performance, ClientConfigSnapshot, PerformanceReport};
 use crate::domain::quest::validate::{validate_book, QuestIssue, QuestIssueKind, QuestSeverity};
 use crate::domain::quest::QuestBook;
@@ -56,6 +64,8 @@ pub enum ImportError {
     QuestBook(String),
     #[error("Ошибка профиля Spark: {0}")]
     Spark(String),
+    #[error("Ошибка скачивания: {0}")]
+    Download(String),
 }
 
 /// Optional inputs for the analyze scenario.
@@ -216,6 +226,146 @@ pub fn analyze_spark_with_options(
         summary.correlated_mods = correlate_mods(&summary, &mod_ids);
     }
     Ok(summary)
+}
+
+/// Downloads all files of a Modrinth `.mrpack` into `cache_dir/downloads/`
+/// using the real HTTP transport, verifies SHA-1/size and returns a report
+/// with per-file outcomes. Client-unsupported files are skipped.
+pub fn download_modrinth_mods(
+    archive_path: &Path,
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(DownloadProgress),
+    cancel: &AtomicBool,
+) -> Result<ModrinthDownloadReport, ImportError> {
+    let fetch = ReqwestFetch::new().map_err(|error| ImportError::Download(error.to_string()))?;
+    download_modrinth_mods_with_fetch(archive_path, cache_dir, &fetch, progress, cancel)
+}
+
+/// Same as [`download_modrinth_mods`] with an injectable transport (used by
+/// tests and future non-HTTP sources).
+pub fn download_modrinth_mods_with_fetch<F: Fetch + ?Sized>(
+    archive_path: &Path,
+    cache_dir: &Path,
+    fetch: &F,
+    progress: &mut dyn FnMut(DownloadProgress),
+    cancel: &AtomicBool,
+) -> Result<ModrinthDownloadReport, ImportError> {
+    let file = File::open(archive_path)
+        .map_err(|error| ImportError::Io(format!("{}: {error}", archive_path.display())))?;
+    let manifest = pack_archive::read_modrinth_manifest(file).map_err(map_pack_archive_error)?;
+    let ModrinthManifest {
+        name: pack_name,
+        version_id: pack_version,
+        files: manifest_files,
+        ..
+    } = manifest;
+
+    let mut slots: Vec<Option<FileDownloadOutcome>> = Vec::with_capacity(manifest_files.len());
+    let mut tasks = Vec::new();
+    for file in manifest_files {
+        if matches!(
+            file.env.as_ref().and_then(|env| env.client),
+            Some(ModrinthEnvSupport::Unsupported)
+        ) {
+            slots.push(Some(FileDownloadOutcome::SkippedUnsupported {
+                path: file.path,
+            }));
+            continue;
+        }
+        let sha1 = file
+            .hashes
+            .sha1
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        match sha1 {
+            Some(expected_sha1) => {
+                tasks.push(download::DownloadTask {
+                    rel_path: file.path.clone(),
+                    urls: file.downloads,
+                    expected_sha1,
+                    expected_size: file.file_size,
+                });
+                slots.push(None);
+            }
+            None => {
+                let error = DownloadError::MissingHash {
+                    path: file.path.clone(),
+                };
+                slots.push(Some(FileDownloadOutcome::Failed {
+                    path: file.path,
+                    reason: error.to_string(),
+                }));
+            }
+        }
+    }
+
+    let outcomes = download::download_files(&tasks, cache_dir, fetch, progress, cancel)
+        .map_err(|error| ImportError::Download(error.to_string()))?;
+    let mut outcomes_iter = outcomes.into_iter();
+    for slot in &mut slots {
+        if slot.is_none() {
+            let outcome = outcomes_iter.next().ok_or_else(|| {
+                ImportError::Download(
+                    "внутренняя ошибка: несовпадение числа результатов скачивания".to_string(),
+                )
+            })?;
+            *slot = Some(outcome_to_file_outcome(outcome));
+        }
+    }
+    let files: Vec<FileDownloadOutcome> = slots.into_iter().flatten().collect();
+    let downloaded = files
+        .iter()
+        .filter(|outcome| matches!(outcome, FileDownloadOutcome::Downloaded { .. }))
+        .count();
+    let cached = files
+        .iter()
+        .filter(|outcome| matches!(outcome, FileDownloadOutcome::Cached { .. }))
+        .count();
+    let skipped_unsupported = files
+        .iter()
+        .filter(|outcome| matches!(outcome, FileDownloadOutcome::SkippedUnsupported { .. }))
+        .count();
+    let failed = files
+        .iter()
+        .filter(|outcome| matches!(outcome, FileDownloadOutcome::Failed { .. }))
+        .count();
+    let cancelled = files
+        .iter()
+        .filter(|outcome| matches!(outcome, FileDownloadOutcome::Cancelled { .. }))
+        .count();
+    let total = files.len();
+    Ok(ModrinthDownloadReport {
+        pack_name,
+        pack_version,
+        files,
+        downloaded,
+        cached,
+        skipped_unsupported,
+        failed,
+        cancelled,
+        total,
+    })
+}
+
+fn map_pack_archive_error(error: PackArchiveError) -> ImportError {
+    match error {
+        PackArchiveError::Io(message) => ImportError::Io(message),
+        other => ImportError::UnsupportedFormat(other.to_string()),
+    }
+}
+
+fn outcome_to_file_outcome(outcome: TaskOutcome) -> FileDownloadOutcome {
+    match outcome {
+        TaskOutcome::Downloaded { path, bytes, .. } => {
+            FileDownloadOutcome::Downloaded { path, bytes }
+        }
+        TaskOutcome::Cached { path, .. } => FileDownloadOutcome::Cached { path },
+        TaskOutcome::Failed { path, error } => FileDownloadOutcome::Failed {
+            path,
+            reason: error.to_string(),
+        },
+        TaskOutcome::Cancelled { path } => FileDownloadOutcome::Cancelled { path },
+    }
 }
 
 /// Resolves the game directory (`minecraft/`) for the client config reader
