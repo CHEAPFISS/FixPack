@@ -16,6 +16,7 @@ import type {
   QuestSavePreview,
   QuestSaveResult,
   ReviewVerdict,
+  SparkProfileSummary,
 } from "./types";
 
 /** Returns the selected directory or `null` when the dialog is cancelled. */
@@ -38,6 +39,16 @@ export async function pickIndexFile(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
+/** Returns an explicitly selected Spark profile JSON path or `null`. */
+export async function pickSparkProfileFile(): Promise<string | null> {
+  const selected = await open({
+    multiple: false,
+    title: "Выберите JSON-профиль Spark",
+    filters: [{ name: "Spark JSON", extensions: ["json"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
 /** Runs the Rust analysis for a pack directory and optional index override. */
 export function analyzePack(
   path: string,
@@ -52,6 +63,17 @@ export function analyzePack(
 /** Runs the static performance analysis for a pack directory (read-only). */
 export function analyzeFps(packPath: string): Promise<PerformanceReport> {
   return invoke<PerformanceReport>("analyze_fps", { instancePath: packPath });
+}
+
+/** Parses a Spark JSON profile, optionally correlating mods with the pack. */
+export function analyzeSpark(
+  profilePath: string,
+  instancePath?: string | null,
+): Promise<SparkProfileSummary> {
+  return invoke<SparkProfileSummary>("analyze_spark", {
+    profilePath,
+    instancePath: instancePath ?? null,
+  });
 }
 
 /**

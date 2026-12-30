@@ -700,3 +700,104 @@ export interface PerformanceReport {
   findings: PerformanceFinding[];
   configWarnings?: string[];
 }
+
+// ---------------------------------------------------------------------------
+// Spark JSON profiles (mirrors `domain::spark`)
+// ---------------------------------------------------------------------------
+
+export type SparkPlatformType =
+  | "server"
+  | "client"
+  | "proxy"
+  | "application"
+  | "unknown";
+
+export interface SparkPlatform {
+  platformType: SparkPlatformType;
+  name: string | null;
+  version: string | null;
+  minecraftVersion: string | null;
+  sparkVersion: number | null;
+  brand: string | null;
+}
+
+export interface SparkTps {
+  last1m: number | null;
+  last5m: number | null;
+  last15m: number | null;
+}
+
+export interface SparkMsptStats {
+  mean: number | null;
+  max: number | null;
+  min: number | null;
+  median: number | null;
+  percentile95: number | null;
+}
+
+export interface SparkMspt {
+  last1m: SparkMsptStats | null;
+  last5m: SparkMsptStats | null;
+}
+
+export interface SparkMemory {
+  heapUsed: number | null;
+  heapMax: number | null;
+}
+
+export interface SparkWindow {
+  window: number;
+  ticks: number | null;
+  tps: number | null;
+  msptMedian: number | null;
+  msptMax: number | null;
+  cpuProcess: number | null;
+  cpuSystem: number | null;
+  durationMs: number | null;
+}
+
+export interface SparkThreadSummary {
+  name: string;
+  totalMs: number;
+}
+
+export type HotspotSource =
+  | { mod: { id: string; label: string } }
+  | "vanilla"
+  | "loader"
+  | "system"
+  | "unknown";
+
+export interface Hotspot {
+  className: string;
+  methodName: string;
+  lineNumber: number | null;
+  source: HotspotSource;
+  selfMs: number;
+  totalMs: number;
+  percent: number;
+}
+
+export interface ModShare {
+  sourceId: string;
+  name: string | null;
+  totalSelfMs: number;
+  percent: number;
+}
+
+export interface SparkProfileSummary {
+  platform: SparkPlatform;
+  startTime: number | null;
+  endTime: number | null;
+  durationMs: number | null;
+  interval: number | null;
+  numberOfTicks: number | null;
+  tps: SparkTps | null;
+  mspt: SparkMspt | null;
+  memory: SparkMemory | null;
+  threads: SparkThreadSummary[];
+  windows: SparkWindow[];
+  hotspots: Hotspot[];
+  modShare: ModShare[];
+  correlatedMods: string[];
+}

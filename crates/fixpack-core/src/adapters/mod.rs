@@ -12,3 +12,4 @@ pub mod quest_book;
 pub mod review;
 pub mod sha1;
 mod snbt;
+pub mod spark;

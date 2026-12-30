@@ -2,21 +2,33 @@ import {
   ambientOcclusionLabel,
   booleanSettingLabel,
   cloudsSettingLabel,
+  formatBytes,
+  formatDuration,
   formatLabels,
+  formatMs,
+  formatPercent,
+  formatTimestamp,
+  formatTps,
   graphicsModeLabel,
+  hotspotSourceLabel,
   issueKindLabels,
   loaderLabels,
+  modShareSourceLabel,
   numberSettingLabel,
   overlapConfidenceLabels,
   particlesSettingLabel,
   performanceCategoryLabels,
   performancePriorityLabels,
+  sparkPlatformTypeLabel,
 } from "./format";
 import type {
   ClientConfigSnapshot,
+  Hotspot,
   OverlapConfidence,
   PackAnalysis,
   PerformanceReport,
+  SparkMsptStats,
+  SparkProfileSummary,
 } from "./types";
 
 const confidenceOrder: Record<OverlapConfidence, number> = {
@@ -38,6 +50,7 @@ export interface Report {
 export function buildReport(
   analysis: PackAnalysis,
   performance: PerformanceReport | null = null,
+  spark: SparkProfileSummary | null = null,
 ): Report {
   const { pack, mods, issues, summary, items } = analysis;
   const MAX_REPORT_GROUPS = 50;
@@ -90,6 +103,70 @@ export function buildReport(
             : "";
         lines.push(
           `- **${priority} · ${category}** \`${finding.ruleId}\`: ${finding.message}${change}${mods}`,
+        );
+      }
+    }
+    lines.push("");
+  }
+
+  if (spark) {
+    lines.push("## Горячие точки");
+    lines.push("");
+    const platform = spark.platform;
+    const platformMeta = [platform.name, platform.version, platform.brand]
+      .filter((value): value is string => Boolean(value && value.trim().length > 0))
+      .join(" · ");
+    lines.push(
+      `- Профиль: ${sparkPlatformTypeLabel(platform.platformType)}${platformMeta ? ` (${platformMeta})` : ""}, Minecraft ${platform.minecraftVersion ?? "неизвестно"}, Spark ${platform.sparkVersion !== null ? `v${platform.sparkVersion}` : "неизвестно"}`,
+    );
+    lines.push(
+      `- Период: ${formatTimestamp(spark.startTime)} — ${formatTimestamp(spark.endTime)}, длительность ${formatDuration(spark.durationMs)}, интервал ${formatMs(spark.interval)}, тиков: ${numberSettingLabel(spark.numberOfTicks)}`,
+    );
+    if (!spark.tps && !spark.mspt && !spark.memory) {
+      lines.push("- Метрики сервера (TPS/MSPT/память) в профиле отсутствуют.");
+    } else {
+      if (spark.tps) {
+        lines.push(
+          `- TPS: 1 мин ${formatTps(spark.tps.last1m)}, 5 мин ${formatTps(spark.tps.last5m)}, 15 мин ${formatTps(spark.tps.last15m)}`,
+        );
+      }
+      if (spark.mspt) {
+        lines.push(
+          `- MSPT (1 мин): ${msptStatsSummary(spark.mspt.last1m)}; MSPT (5 мин): ${msptStatsSummary(spark.mspt.last5m)}`,
+        );
+      }
+      if (spark.memory) {
+        lines.push(
+          `- Память (heap): ${formatBytes(spark.memory.heapUsed)} из ${formatBytes(spark.memory.heapMax)}`,
+        );
+      }
+    }
+    if (spark.correlatedMods.length > 0) {
+      lines.push(
+        `- Связанные моды сборки: ${spark.correlatedMods.map((id) => `\`${id}\``).join(", ")}`,
+      );
+    }
+    if (spark.hotspots.length === 0) {
+      lines.push("Горячих точек нет.");
+    } else {
+      lines.push("");
+      lines.push("### Топ горячих точек (до 20)");
+      lines.push("");
+      for (const hotspot of spark.hotspots.slice(0, 20)) {
+        lines.push(`- ${hotspotSummary(hotspot)}`);
+      }
+      if (spark.hotspots.length > 20) {
+        lines.push(`- …и ещё ${spark.hotspots.length - 20} точек в профиле.`);
+      }
+    }
+    if (spark.modShare.length > 0) {
+      lines.push("");
+      lines.push("### Доли по модам");
+      lines.push("");
+      for (const share of spark.modShare) {
+        const label = modShareSourceLabel(share);
+        lines.push(
+          `- ${label} (\`${share.sourceId}\`): ${formatPercent(share.percent)}, ${formatMs(share.totalSelfMs)} self`,
         );
       }
     }
@@ -243,6 +320,7 @@ export function buildReport(
       recipes: [],
     },
     ...(performance ? { performance } : {}),
+    ...(spark ? { spark } : {}),
   };
 
   return {
@@ -282,4 +360,24 @@ function configSummary(config: ClientConfigSnapshot): string {
     `сглаженное освещение ${ambientOcclusionLabel(config.ambientOcclusion)}`,
     `шейдер-паки ${shaderPacks.length > 0 ? shaderPacks.join(", ") : "—"}`,
   ].join(", ");
+}
+
+function msptStatsSummary(stats: SparkMsptStats | null): string {
+  if (!stats) {
+    return "—";
+  }
+  return [
+    `среднее ${formatMs(stats.mean)}`,
+    `медиана ${formatMs(stats.median)}`,
+    `95% ${formatMs(stats.percentile95)}`,
+    `макс ${formatMs(stats.max)}`,
+    `мин ${formatMs(stats.min)}`,
+  ].join(", ");
+}
+
+function hotspotSummary(hotspot: Hotspot): string {
+  const location = `${hotspot.className}#${hotspot.methodName}${
+    hotspot.lineNumber !== null ? `:${hotspot.lineNumber}` : ""
+  }`;
+  return `\`${location}\` — ${formatPercent(hotspot.percent)} self, ${formatMs(hotspot.selfMs)} self / ${formatMs(hotspot.totalMs)} total, источник: ${hotspotSourceLabel(hotspot.source)}`;
 }

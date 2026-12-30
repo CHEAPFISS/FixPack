@@ -4,17 +4,31 @@ import {
   ambientOcclusionLabel,
   booleanSettingLabel,
   cloudsSettingLabel,
+  formatBytes,
+  formatDuration,
+  formatMs,
+  formatPercent,
+  formatTimestamp,
+  formatTps,
   graphicsModeLabel,
+  hotspotSourceLabel,
+  isModHotspotSource,
+  modShareSourceLabel,
   numberSettingLabel,
   particlesSettingLabel,
   performanceCategoryLabels,
   performancePriorityLabels,
+  sparkPlatformTypeLabel,
 } from "../lib/format";
 import type {
+  Hotspot,
+  ModShare,
   PerformanceCategory,
   PerformanceFinding,
   PerformancePriority,
   PerformanceReport,
+  SparkMsptStats,
+  SparkProfileSummary,
 } from "../lib/types";
 
 interface PerformanceTabProps {
@@ -24,6 +38,10 @@ interface PerformanceTabProps {
   error: string | null;
   onAnalyze: () => void;
   onSelectMod: (modId: string) => void;
+  sparkSummary: SparkProfileSummary | null;
+  sparkLoading: boolean;
+  sparkError: string | null;
+  onPickSparkProfile: () => void;
 }
 
 type PriorityFilter = "all" | PerformancePriority;
@@ -80,9 +98,20 @@ export function PerformanceTab({
   error,
   onAnalyze,
   onSelectMod,
+  sparkSummary,
+  sparkLoading,
+  sparkError,
+  onPickSparkProfile,
 }: PerformanceTabProps) {
   const [priorityFilter, setPriorityFilter] = useState<PriorityFilter>("all");
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
+  const sparkCorrelated = useMemo(
+    () =>
+      new Set(
+        (sparkSummary?.correlatedMods ?? []).map((modId) => modId.toLowerCase()),
+      ),
+    [sparkSummary],
+  );
 
   const filtered = useMemo(() => {
     if (!report) {
@@ -216,6 +245,7 @@ export function PerformanceTab({
                 <FindingCard
                   key={`${finding.ruleId}:${index}`}
                   finding={finding}
+                  sparkCorrelated={sparkCorrelated}
                   onSelectMod={onSelectMod}
                 />
               ))}
@@ -223,19 +253,32 @@ export function PerformanceTab({
           )}
         </>
       )}
+
+      <SparkSection
+        summary={sparkSummary}
+        loading={sparkLoading}
+        error={sparkError}
+        onPick={onPickSparkProfile}
+        onSelectMod={onSelectMod}
+      />
     </div>
   );
 }
 
 function FindingCard({
   finding,
+  sparkCorrelated,
   onSelectMod,
 }: {
   finding: PerformanceFinding;
+  sparkCorrelated: Set<string>;
   onSelectMod: (modId: string) => void;
 }) {
   const hasChange =
     finding.currentValue !== null || finding.suggestedValue !== null;
+  const sparkLinked = finding.modIds.some((modId) =>
+    sparkCorrelated.has(modId.toLowerCase()),
+  );
   return (
     <article
       className={`performance-card ${priorityClass(finding.priority)}`}
@@ -247,6 +290,14 @@ function FindingCard({
         <span className="performance-category">
           {performanceCategoryLabels[finding.category]}
         </span>
+        {sparkLinked && (
+          <span
+            className="spark-linked"
+            title="Мод из этого правила есть в загруженном Spark-профиле"
+          >
+            есть в Spark-профиле
+          </span>
+        )}
         <span className="performance-rule-id mono">{finding.ruleId}</span>
       </div>
       <p className="performance-message">{finding.message}</p>
@@ -272,5 +323,350 @@ function FindingCard({
         </div>
       )}
     </article>
+  );
+}
+
+const SHARE_SPECIAL_SOURCES = new Set(["minecraft", "loader", "system", "unknown"]);
+
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(100, value));
+}
+
+function msptStatsText(stats: SparkMsptStats | null | undefined): string {
+  if (!stats) {
+    return "—";
+  }
+  return [
+    `среднее ${formatMs(stats.mean)}`,
+    `медиана ${formatMs(stats.median)}`,
+    `95% ${formatMs(stats.percentile95)}`,
+    `макс ${formatMs(stats.max)}`,
+    `мин ${formatMs(stats.min)}`,
+  ].join(", ");
+}
+
+function SparkSection({
+  summary,
+  loading,
+  error,
+  onPick,
+  onSelectMod,
+}: {
+  summary: SparkProfileSummary | null;
+  loading: boolean;
+  error: string | null;
+  onPick: () => void;
+  onSelectMod: (modId: string) => void;
+}) {
+  return (
+    <section className="performance-spark">
+      <div className="spark-head">
+        <div>
+          <h4>Spark-профиль</h4>
+          <p className="muted">
+            Полный JSON-экспорт из{" "}
+            <code>spark.lucko.me/&lt;код&gt;?raw=1&amp;full=1</code>. Файл обрабатывается
+            локально и не изменяется. Spark не измеряет FPS: клиентский профиль показывает
+            горячие точки потоков клиента, включая рендер-поток.
+          </p>
+        </div>
+        <button type="button" className="btn" disabled={loading} onClick={onPick}>
+          {loading ? "Разбор…" : summary ? "Другой профиль…" : "Выбрать профиль Spark…"}
+        </button>
+      </div>
+
+      {error && (
+        <div className="spark-error error-text" role="alert">
+          {error}
+        </div>
+      )}
+
+      {!summary && !loading && !error && (
+        <p className="muted spark-empty">
+          Профиль не загружен. Экспортируйте JSON:{" "}
+          <code>spark.lucko.me/&lt;код&gt;?raw=1&amp;full=1</code>.
+        </p>
+      )}
+
+      {summary && <SparkSummaryView summary={summary} onSelectMod={onSelectMod} />}
+    </section>
+  );
+}
+
+function SparkSummaryView({
+  summary,
+  onSelectMod,
+}: {
+  summary: SparkProfileSummary;
+  onSelectMod: (modId: string) => void;
+}) {
+  const { platform } = summary;
+  const platformMeta = [platform.name, platform.version, platform.brand].filter(
+    (value): value is string => Boolean(value && value.trim().length > 0),
+  );
+  const summaryRows: Array<[string, string]> = [
+    ["Платформа", sparkPlatformTypeLabel(platform.platformType)],
+    ["Имя / версия", platformMeta.length > 0 ? platformMeta.join(" · ") : "—"],
+    ["Minecraft", platform.minecraftVersion ?? "—"],
+    ["Spark", platform.sparkVersion !== null ? `v${platform.sparkVersion}` : "—"],
+    ["Начало", formatTimestamp(summary.startTime)],
+    ["Конец", formatTimestamp(summary.endTime)],
+    ["Длительность", formatDuration(summary.durationMs)],
+    ["Интервал", formatMs(summary.interval)],
+    ["Тиков", numberSettingLabel(summary.numberOfTicks)],
+  ];
+  const hasServerMetrics = Boolean(summary.tps || summary.mspt || summary.memory);
+
+  return (
+    <>
+      <div className="performance-config-grid spark-summary-grid">
+        {summaryRows.map(([label, value]) => (
+          <div className="performance-config-item" key={label}>
+            <span className="performance-config-label">{label}</span>
+            <span className="performance-config-value">{value}</span>
+          </div>
+        ))}
+      </div>
+
+      <div className="spark-block">
+        <h5>Метрики сервера</h5>
+        <p className="muted spark-note">
+          TPS и MSPT — метрики серверного тика; в клиентском профиле они относятся к
+          встроенному серверу и могут отсутствовать.
+        </p>
+        {!hasServerMetrics ? (
+          <p className="muted">TPS/MSPT/память в профиле отсутствуют.</p>
+        ) : (
+          <div className="spark-metrics">
+            {summary.tps && (
+              <div className="spark-metric-row">
+                <span className="performance-config-label">TPS</span>
+                <span>
+                  1 мин: {formatTps(summary.tps.last1m)} · 5 мин:{" "}
+                  {formatTps(summary.tps.last5m)} · 15 мин: {formatTps(summary.tps.last15m)}
+                </span>
+              </div>
+            )}
+            {summary.mspt && (
+              <>
+                <div className="spark-metric-row">
+                  <span className="performance-config-label">MSPT, 1 мин</span>
+                  <span>{msptStatsText(summary.mspt.last1m)}</span>
+                </div>
+                <div className="spark-metric-row">
+                  <span className="performance-config-label">MSPT, 5 мин</span>
+                  <span>{msptStatsText(summary.mspt.last5m)}</span>
+                </div>
+              </>
+            )}
+            {summary.memory && (
+              <div className="spark-metric-row">
+                <span className="performance-config-label">Память (heap)</span>
+                <span>
+                  {formatBytes(summary.memory.heapUsed)} из{" "}
+                  {formatBytes(summary.memory.heapMax)}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="spark-block">
+        <h5>Горячие точки</h5>
+        {summary.hotspots.length === 0 ? (
+          <p className="muted">Горячих точек нет: профиль не содержит рабочих кадров.</p>
+        ) : (
+          <div className="spark-table-wrap">
+            <table className="spark-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Класс#метод:строка</th>
+                  <th>Источник</th>
+                  <th className="num">Self, мс</th>
+                  <th className="num">Total, мс</th>
+                  <th>Доля</th>
+                </tr>
+              </thead>
+              <tbody>
+                {summary.hotspots.map((hotspot, index) => (
+                  <HotspotRow
+                    key={`${hotspot.className}:${hotspot.methodName}:${hotspot.lineNumber ?? ""}`}
+                    index={index}
+                    hotspot={hotspot}
+                    onSelectMod={onSelectMod}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {summary.modShare.length > 0 && (
+        <div className="spark-block">
+          <h5>Доля по модам</h5>
+          <div className="spark-shares">
+            {summary.modShare.map((share) => (
+              <ModShareRow
+                key={share.sourceId}
+                share={share}
+                onSelectMod={onSelectMod}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {summary.correlatedMods.length > 0 && (
+        <div className="spark-block">
+          <h5>Связанные моды сборки</h5>
+          <div className="performance-mods">
+            {summary.correlatedMods.map((modId) => (
+              <button
+                key={modId}
+                type="button"
+                className="mod-link"
+                onClick={() => onSelectMod(modId)}
+              >
+                {modId}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {summary.windows.length > 0 && (
+        <div className="spark-block">
+          <h5>Окна времени</h5>
+          <div className="spark-table-wrap">
+            <table className="spark-table spark-windows">
+              <thead>
+                <tr>
+                  <th>Окно</th>
+                  <th className="num">Тики</th>
+                  <th className="num">TPS</th>
+                  <th className="num">MSPT медиана</th>
+                  <th className="num">MSPT макс</th>
+                  <th className="num">CPU процесс</th>
+                  <th className="num">CPU система</th>
+                  <th className="num">Длительность</th>
+                </tr>
+              </thead>
+              <tbody>
+                {summary.windows.map((window) => (
+                  <tr key={window.window}>
+                    <td className="mono">{window.window}</td>
+                    <td className="num">{numberSettingLabel(window.ticks)}</td>
+                    <td className="num">{formatTps(window.tps)}</td>
+                    <td className="num">{formatMs(window.msptMedian)}</td>
+                    <td className="num">{formatMs(window.msptMax)}</td>
+                    <td className="num">{window.cpuProcess === null ? "—" : `${window.cpuProcess.toFixed(2)}`}</td>
+                    <td className="num">{window.cpuSystem === null ? "—" : `${window.cpuSystem.toFixed(2)}`}</td>
+                    <td className="num">{formatDuration(window.durationMs)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+function HotspotRow({
+  index,
+  hotspot,
+  onSelectMod,
+}: {
+  index: number;
+  hotspot: Hotspot;
+  onSelectMod: (modId: string) => void;
+}) {
+  const location = `${hotspot.className}#${hotspot.methodName}${
+    hotspot.lineNumber !== null ? `:${hotspot.lineNumber}` : ""
+  }`;
+  const modSource = isModHotspotSource(hotspot.source) ? hotspot.source.mod : null;
+  return (
+    <tr>
+      <td className="num">{index + 1}</td>
+      <td className="mono spark-location">{location}</td>
+      <td>
+        {modSource ? (
+          <button
+            type="button"
+            className="mod-link"
+            title={modSource.id}
+            onClick={() => onSelectMod(modSource.id)}
+          >
+            {modSource.label || modSource.id}
+          </button>
+        ) : (
+          hotspotSourceLabel(hotspot.source)
+        )}
+      </td>
+      <td className="num">{formatMs(hotspot.selfMs)}</td>
+      <td className="num">{formatMs(hotspot.totalMs)}</td>
+      <td>
+        <PercentBar percent={hotspot.percent} />
+      </td>
+    </tr>
+  );
+}
+
+function ModShareRow({
+  share,
+  onSelectMod,
+}: {
+  share: ModShare;
+  onSelectMod: (modId: string) => void;
+}) {
+  const isMod = !SHARE_SPECIAL_SOURCES.has(share.sourceId);
+  const label = modShareSourceLabel(share);
+  return (
+    <div className="spark-share-row">
+      <div className="spark-share-head">
+        {isMod ? (
+          <button
+            type="button"
+            className="mod-link"
+            title={share.sourceId}
+            onClick={() => onSelectMod(share.sourceId)}
+          >
+            {label}
+          </button>
+        ) : (
+          <span>{label}</span>
+        )}
+        <span className="muted">
+          {formatMs(share.totalSelfMs)} · {formatPercent(share.percent)}
+        </span>
+      </div>
+      <div className="hotspot-bar-track">
+        <div
+          className="hotspot-bar-fill"
+          style={{ width: `${clampPercent(share.percent)}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function PercentBar({ percent }: { percent: number }) {
+  return (
+    <div className="hotspot-percent">
+      <div className="hotspot-bar-track">
+        <div
+          className="hotspot-bar-fill"
+          style={{ width: `${clampPercent(percent)}%` }}
+        />
+      </div>
+      <span className="num">{formatPercent(percent)}</span>
+    </div>
   );
 }

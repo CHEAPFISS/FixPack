@@ -9,4 +9,5 @@ pub mod overlap_review;
 pub mod pack;
 pub mod performance;
 pub mod quest;
+pub mod spark;
 pub mod version;

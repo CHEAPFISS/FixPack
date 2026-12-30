@@ -11,6 +11,7 @@ use crate::adapters::index::{self, IndexLoadError};
 use crate::adapters::pack::{self, PackLoadError};
 use crate::adapters::quest_book as quest_book_adapter;
 use crate::adapters::review::{self, ReviewError};
+use crate::adapters::spark as spark_adapter;
 use crate::domain::analysis::{self, ModNode, PackAnalysis};
 use crate::domain::items::{
     ItemIndex, ItemIndexErrorKind, ItemIndexInput, ItemIndexView, ModRef, OverlapConfidence,
@@ -24,6 +25,7 @@ use crate::domain::pack::PackInfo;
 use crate::domain::performance::{analyze_performance, ClientConfigSnapshot, PerformanceReport};
 use crate::domain::quest::validate::{validate_book, QuestIssue, QuestIssueKind, QuestSeverity};
 use crate::domain::quest::QuestBook;
+use crate::domain::spark::{correlate_mods, summarize, SparkProfileSummary};
 
 pub use crate::adapters::quest_book::{
     FileSnapshot, LangLayout, LoadedQuestBook, QuestBackupInfo, QuestBookMetadata,
@@ -52,6 +54,8 @@ pub enum ImportError {
     QuestBookConflict(String),
     #[error("Ошибка книги квестов: {0}")]
     QuestBook(String),
+    #[error("Ошибка профиля Spark: {0}")]
+    Spark(String),
 }
 
 /// Optional inputs for the analyze scenario.
@@ -174,6 +178,44 @@ pub fn analyze_fps_with_options(
     let mut report = analyze_performance(&descriptors, &config);
     report.config_warnings = config_warnings;
     Ok(report)
+}
+
+/// Reads a Spark JSON profile and builds the summary. When `instance_path` is
+/// given, the pack is loaded and `correlated_mods` is filled with profile
+/// source ids that match mod ids installed in the pack.
+pub fn analyze_spark(
+    profile_path: &Path,
+    instance_path: Option<&Path>,
+) -> Result<SparkProfileSummary, ImportError> {
+    analyze_spark_with_options(profile_path, instance_path, LoadOptions::default())
+}
+
+/// Same as [`analyze_spark`] with explicit load options (for example, an app
+/// cache directory for parsed jar metadata).
+pub fn analyze_spark_with_options(
+    profile_path: &Path,
+    instance_path: Option<&Path>,
+    options: LoadOptions<'_>,
+) -> Result<SparkProfileSummary, ImportError> {
+    let profile = spark_adapter::read_spark_profile(profile_path)
+        .map_err(|error| ImportError::Spark(error.to_string()))?;
+    let mut summary = summarize(&profile);
+    if let Some(instance_path) = instance_path {
+        let loaded = pack::load_pack(instance_path, options.cache_dir).map_err(map_load_error)?;
+        let mut mod_ids: Vec<String> = loaded
+            .mods
+            .iter()
+            .map(|pack_mod| pack_mod.descriptor.id.clone())
+            .collect();
+        mod_ids.extend(
+            loaded
+                .bundled
+                .iter()
+                .map(|bundled| bundled.descriptor.id.clone()),
+        );
+        summary.correlated_mods = correlate_mods(&summary, &mod_ids);
+    }
+    Ok(summary)
 }
 
 /// Resolves the game directory (`minecraft/`) for the client config reader

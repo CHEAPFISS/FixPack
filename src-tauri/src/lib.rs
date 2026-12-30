@@ -9,7 +9,7 @@ use fixpack_core::domain::overlap_review::ReviewVerdict;
 use fixpack_core::domain::quest::QuestBook;
 use fixpack_core::{
     FileSnapshot, LoadOptions, LoadedQuestBook, PackAnalysis, PerformanceReport, QuestBackupInfo,
-    QuestIssue, QuestSavePreview, QuestSaveResult,
+    QuestIssue, QuestSavePreview, QuestSaveResult, SparkProfileSummary,
 };
 use tauri::Manager;
 
@@ -46,6 +46,26 @@ fn analyze_fps(app: tauri::AppHandle, instance_path: String) -> Result<Performan
     let cache_dir = fixpack_cache_dir(&app);
     fixpack_core::analyze_fps_with_options(
         Path::new(&instance_path),
+        LoadOptions {
+            index_path: None,
+            cache_dir: cache_dir.as_deref(),
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Reads a Spark JSON profile and builds the summary; the optional instance
+/// path correlates profile sources with installed mods (read-only, no network).
+#[tauri::command]
+fn analyze_spark(
+    app: tauri::AppHandle,
+    profile_path: String,
+    instance_path: Option<String>,
+) -> Result<SparkProfileSummary, String> {
+    let cache_dir = fixpack_cache_dir(&app);
+    fixpack_core::analyze_spark_with_options(
+        Path::new(&profile_path),
+        instance_path.as_deref().map(Path::new),
         LoadOptions {
             index_path: None,
             cache_dir: cache_dir.as_deref(),
@@ -176,6 +196,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             analyze_pack,
             analyze_fps,
+            analyze_spark,
             save_report,
             save_overlap_decision,
             load_quest_book,

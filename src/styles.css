@@ -2092,6 +2092,16 @@ button {
   color: #fde68a;
 }
 
+.spark-linked {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  background: rgba(56, 189, 248, 0.15);
+  color: #7dd3fc;
+}
+
 .performance-category {
   font-size: 12px;
   color: var(--text-muted);
@@ -2125,4 +2135,179 @@ button {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+/* Spark profile section */
+.performance-spark {
+  margin-top: 8px;
+  padding: 16px 18px 24px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.spark-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.spark-head h4 {
+  margin: 0 0 4px;
+  font-size: 14px;
+}
+
+.spark-head p {
+  font-size: 12.5px;
+  line-height: 1.45;
+  max-width: 760px;
+}
+
+.spark-head code,
+.spark-empty code {
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+
+.spark-error {
+  padding: 10px 12px;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  border-radius: var(--radius);
+  background: rgba(248, 113, 113, 0.1);
+  color: #fecaca;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.spark-empty {
+  font-size: 12.5px;
+}
+
+.spark-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.spark-block h5 {
+  margin: 0;
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-dim);
+}
+
+.spark-note {
+  font-size: 12px;
+}
+
+.spark-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.spark-metric-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 150px) 1fr;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  font-size: 12.5px;
+}
+
+.spark-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.spark-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.spark-table th {
+  padding: 7px 10px;
+  text-align: left;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.spark-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.spark-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.spark-table .num {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.spark-location {
+  overflow-wrap: anywhere;
+  font-size: 11.5px;
+}
+
+.hotspot-percent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 150px;
+}
+
+.hotspot-bar-track {
+  flex: 1;
+  min-width: 60px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(100, 116, 139, 0.25);
+  overflow: hidden;
+}
+
+.hotspot-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-strong), var(--accent));
+}
+
+.spark-shares {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.spark-share-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.spark-share-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
 }

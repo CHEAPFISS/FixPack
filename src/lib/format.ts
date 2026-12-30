@@ -1,11 +1,14 @@
 import type {
   DependencyKind,
+  HotspotSource,
   IssueKind,
   LoaderKind,
+  ModShare,
   ModStatus,
   PackFormat,
   PerformanceCategory,
   PerformancePriority,
+  SparkPlatformType,
 } from "./types";
 
 export const loaderLabels: Record<LoaderKind, string> = {
@@ -154,4 +157,113 @@ export function cloudsSettingLabel(value: string | null | undefined): string {
 
 export function numberSettingLabel(value: number | null | undefined): string {
   return value === null || value === undefined ? "—" : String(value);
+}
+
+const sparkPlatformTypeLabels: Record<SparkPlatformType, string> = {
+  server: "Сервер",
+  client: "Клиент",
+  proxy: "Прокси",
+  application: "Приложение",
+  unknown: "Неизвестно",
+};
+
+const hotspotSourceLabels: Record<
+  Exclude<HotspotSource, { mod: { id: string; label: string } }>,
+  string
+> = {
+  vanilla: "Minecraft (ваниль)",
+  loader: "Загрузчик",
+  system: "Система",
+  unknown: "Неизвестно",
+};
+
+export function sparkPlatformTypeLabel(value: SparkPlatformType): string {
+  return sparkPlatformTypeLabels[value] ?? value;
+}
+
+export function hotspotSourceLabel(source: HotspotSource): string {
+  if (typeof source === "string") {
+    return hotspotSourceLabels[source] ?? source;
+  }
+  return source.mod.label || source.mod.id;
+}
+
+export function isModHotspotSource(
+  source: HotspotSource,
+): source is { mod: { id: string; label: string } } {
+  return typeof source !== "string";
+}
+
+export function modShareSourceLabel(share: ModShare): string {
+  if (share.sourceId === "minecraft") {
+    return hotspotSourceLabels.vanilla;
+  }
+  return share.name ?? share.sourceId;
+}
+
+function formatNumber(value: number, digits = 2): string {
+  if (!Number.isFinite(value)) {
+    return "—";
+  }
+  return Number(value.toFixed(digits)).toString();
+}
+
+export function formatMs(value: number | null | undefined): string {
+  if (value === null || value === undefined) {
+    return "—";
+  }
+  return `${formatNumber(value)} мс`;
+}
+
+export function formatPercent(value: number | null | undefined): string {
+  if (value === null || value === undefined) {
+    return "—";
+  }
+  return `${formatNumber(value)}%`;
+}
+
+export function formatTps(value: number | null | undefined): string {
+  if (value === null || value === undefined) {
+    return "—";
+  }
+  return `${formatNumber(value)} TPS`;
+}
+
+export function formatDuration(durationMs: number | null | undefined): string {
+  if (durationMs === null || durationMs === undefined || !Number.isFinite(durationMs)) {
+    return "—";
+  }
+  if (durationMs < 1000) {
+    return `${Math.round(durationMs)} мс`;
+  }
+  const seconds = durationMs / 1000;
+  if (seconds < 60) {
+    return `${formatNumber(seconds, 1)} с`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  const rest = Math.round(seconds % 60);
+  return `${minutes} мин ${rest} с`;
+}
+
+export function formatTimestamp(epochMs: number | null | undefined): string {
+  if (epochMs === null || epochMs === undefined) {
+    return "—";
+  }
+  const date = new Date(epochMs);
+  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("ru-RU");
+}
+
+export function formatBytes(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return "—";
+  }
+  const gib = 1024 ** 3;
+  const mib = 1024 ** 2;
+  if (Math.abs(value) >= gib) {
+    return `${formatNumber(value / gib)} ГБ`;
+  }
+  if (Math.abs(value) >= mib) {
+    return `${formatNumber(value / mib, 1)} МБ`;
+  }
+  return `${Math.round(value)} Б`;
 }

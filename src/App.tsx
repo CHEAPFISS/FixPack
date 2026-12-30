@@ -3,13 +3,20 @@ import { useMemo, useState } from "react";
 import {
   analyzeFps,
   analyzePack,
+  analyzeSpark,
   exportReport,
   pickIndexFile,
   pickPackDirectory,
+  pickSparkProfileFile,
   saveOverlapDecision,
 } from "./lib/ipc";
 import { buildReport } from "./lib/report";
-import type { PackAnalysis, PerformanceReport, ReviewVerdict } from "./lib/types";
+import type {
+  PackAnalysis,
+  PerformanceReport,
+  ReviewVerdict,
+  SparkProfileSummary,
+} from "./lib/types";
 import { IssuesTab } from "./components/IssuesTab";
 import { ItemsTab } from "./components/ItemsTab";
 import { ModDetails } from "./components/ModDetails";
@@ -57,6 +64,9 @@ export default function App() {
   const [performanceReport, setPerformanceReport] = useState<PerformanceReport | null>(null);
   const [performanceLoading, setPerformanceLoading] = useState(false);
   const [performanceError, setPerformanceError] = useState<string | null>(null);
+  const [sparkSummary, setSparkSummary] = useState<SparkProfileSummary | null>(null);
+  const [sparkLoading, setSparkLoading] = useState(false);
+  const [sparkError, setSparkError] = useState<string | null>(null);
 
   const modsByKey = useMemo(
     () => new Map((analysis?.mods ?? []).map((mod) => [mod.key, mod])),
@@ -94,6 +104,8 @@ export default function App() {
       setAnalysis(result);
       setPerformanceReport(null);
       setPerformanceError(null);
+      setSparkSummary(null);
+      setSparkError(null);
       setTab("graph");
       setSelectedKey(null);
     } catch (caught) {
@@ -109,7 +121,7 @@ export default function App() {
     }
     setStatusMessage(null);
     try {
-      const report = buildReport(analysis, performanceReport);
+      const report = buildReport(analysis, performanceReport, sparkSummary);
       const safeName = analysis.pack.name.replace(/[^\p{L}\p{N}_-]+/gu, "_") || "pack";
       const saved = await exportReport(
         `${safeName}-fixpack-report.md`,
@@ -136,6 +148,8 @@ export default function App() {
       setAnalysis(result);
       setPerformanceReport(null);
       setPerformanceError(null);
+      setSparkSummary(null);
+      setSparkError(null);
       setStatusMessage("Сборка обновлена");
     } catch (caught) {
       setError(describeError(caught));
@@ -206,6 +220,32 @@ export default function App() {
       setPerformanceError(describeError(caught));
     } finally {
       setPerformanceLoading(false);
+    }
+  }
+
+  async function handlePickSparkProfile() {
+    if (!analysis) {
+      return;
+    }
+    setStatusMessage(null);
+    try {
+      const selected = await pickSparkProfileFile();
+      if (!selected) {
+        return;
+      }
+      setSparkLoading(true);
+      setSparkError(null);
+      setSparkSummary(null);
+      try {
+        const summary = await analyzeSpark(selected, analysis.pack.sourcePath);
+        setSparkSummary(summary);
+      } catch (caught) {
+        setSparkError(describeError(caught));
+      } finally {
+        setSparkLoading(false);
+      }
+    } catch (caught) {
+      setSparkError(describeError(caught));
     }
   }
 
@@ -336,6 +376,10 @@ export default function App() {
               error={performanceError}
               onAnalyze={() => void handleAnalyzePerformance()}
               onSelectMod={handleSelectPerformanceMod}
+              sparkSummary={sparkSummary}
+              sparkLoading={sparkLoading}
+              sparkError={sparkError}
+              onPickSparkProfile={() => void handlePickSparkProfile()}
             />
           )}
         </section>

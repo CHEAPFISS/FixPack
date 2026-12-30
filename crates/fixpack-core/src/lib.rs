@@ -10,16 +10,16 @@ mod application;
 pub mod domain;
 
 pub use application::{
-    analysis_input_fingerprint, analyze_fps, analyze_fps_with_options,
-    clear_ai_verdict_with_analysis, clear_ai_verdict_with_options, list_quest_backups,
-    load_and_analyze, load_and_analyze_with_options, load_quest_book, preview_quest_book_save,
-    remove_ai_suggested_pair_with_analysis, remove_ai_suggested_pair_with_options,
-    restore_quest_backup, save_ai_suggested_pair_with_analysis,
-    save_ai_suggested_pair_with_options, save_ai_verdict_with_options,
-    save_ai_verdicts_with_analysis, save_overlap_decision, save_overlap_decision_with_options,
-    save_quest_book, validate_quest_book, FileSnapshot, ImportError, LangLayout, LoadOptions,
-    LoadedQuestBook, QuestBackupInfo, QuestBookMetadata, QuestSavePreview, QuestSaveResult,
-    UnsupportedBookReason,
+    analysis_input_fingerprint, analyze_fps, analyze_fps_with_options, analyze_spark,
+    analyze_spark_with_options, clear_ai_verdict_with_analysis, clear_ai_verdict_with_options,
+    list_quest_backups, load_and_analyze, load_and_analyze_with_options, load_quest_book,
+    preview_quest_book_save, remove_ai_suggested_pair_with_analysis,
+    remove_ai_suggested_pair_with_options, restore_quest_backup,
+    save_ai_suggested_pair_with_analysis, save_ai_suggested_pair_with_options,
+    save_ai_verdict_with_options, save_ai_verdicts_with_analysis, save_overlap_decision,
+    save_overlap_decision_with_options, save_quest_book, validate_quest_book, FileSnapshot,
+    ImportError, LangLayout, LoadOptions, LoadedQuestBook, QuestBackupInfo, QuestBookMetadata,
+    QuestSavePreview, QuestSaveResult, UnsupportedBookReason,
 };
 pub use domain::analysis::PackAnalysis;
 pub use domain::performance::{
@@ -27,3 +27,8 @@ pub use domain::performance::{
     PerformanceFinding, PerformancePriority, PerformanceReport, PerformanceRule,
 };
 pub use domain::quest::validate::{QuestIssue, QuestIssueKind, QuestSeverity};
+pub use domain::spark::{
+    Hotspot, HotspotSource, ModShare, SparkMemory, SparkMspt, SparkMsptStats, SparkPlatform,
+    SparkPlatformType, SparkProfileData, SparkProfileSummary, SparkThreadSummary, SparkTps,
+    SparkWindow,
+};
