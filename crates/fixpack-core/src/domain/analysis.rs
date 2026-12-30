@@ -623,7 +623,10 @@ fn report_duplicates(
     }
 }
 
-/// Skipped when the pack loader is unknown (plain mods folder).
+/// Skipped when the pack loader is unknown (plain mods folder). When Sinytra
+/// Connector (`connectormod`) is installed in a Forge/NeoForge pack, Fabric
+/// mods are loaded by it intentionally and do not produce LoaderMismatch; the
+/// reverse direction (loader mods in a Fabric pack) is still reported.
 fn report_loader_mismatches(
     loaded: &LoadedPack,
     nodes: &[ModNode],
@@ -634,8 +637,16 @@ fn report_loader_mismatches(
     if pack_loader == LoaderKind::Unknown {
         return;
     }
+    let connector_present = nodes
+        .iter()
+        .any(|node| node.mod_id.eq_ignore_ascii_case("connectormod"));
+    let connector_accepts_fabric =
+        connector_present && matches!(pack_loader, LoaderKind::Forge | LoaderKind::NeoForge);
     for (index, pack_mod) in loaded.mods.iter().enumerate() {
         let loader = pack_mod.descriptor.loader;
+        if connector_accepts_fabric && loader == LoaderKind::Fabric {
+            continue;
+        }
         if loader != LoaderKind::Unknown && loader != pack_loader {
             raise(statuses, index, Severity::Error);
             issues.push(Issue {
@@ -735,6 +746,16 @@ fn builtin_version(mod_id: &str, pack: &PackInfo) -> Option<Option<String>> {
         } else {
             None
         }),
+        // Fabric Loader >= 0.15 bundles MixinExtras, so the exact version is
+        // unknown here: builtin with `satisfied = None` instead of checking a
+        // possibly older nested jar. Only for Fabric packs.
+        "mixinextras" => {
+            if pack.loader == LoaderKind::Fabric {
+                Some(None)
+            } else {
+                None
+            }
+        }
         "java" => Some(None),
         _ => None,
     }
@@ -776,6 +797,7 @@ fn builtin_label(mod_id: &str, pack: &PackInfo) -> String {
         "fabricloader" | "fabric-loader" if pack.loader == LoaderKind::Fabric => {
             "Fabric Loader".to_string()
         }
+        "mixinextras" if pack.loader == LoaderKind::Fabric => "MixinExtras".to_string(),
         other => other.to_string(),
     }
 }

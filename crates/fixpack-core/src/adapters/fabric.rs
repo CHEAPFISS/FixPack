@@ -13,10 +13,17 @@ type JsonObject = Map<String, Value>;
 
 /// Parses mod metadata; fails when JSON is invalid or `id` is missing.
 /// A missing version defaults to `"unknown"` so analysis skips range checks.
+///
+/// Fabric Loader parses `fabric.mod.json` leniently (Gson accepts literal
+/// newlines/control characters inside strings). Real mods put raw newlines in
+/// `description`; [`sanitize_control_chars_in_strings`] escapes only control
+/// characters inside JSON strings (`\uXXXX`) and leaves control characters
+/// outside strings untouched so genuinely broken JSON still errors.
 pub fn parse(content: &str) -> Result<ModDescriptor, String> {
     let content = content.trim_start_matches('\u{feff}');
-    let value: Value =
-        serde_json::from_str(content).map_err(|e| format!("некорректный fabric.mod.json: {e}"))?;
+    let sanitized = sanitize_control_chars_in_strings(content);
+    let value: Value = serde_json::from_str(&sanitized)
+        .map_err(|e| format!("некорректный fabric.mod.json: {e}"))?;
     let object = value
         .as_object()
         .ok_or_else(|| "fabric.mod.json не является JSON-объектом".to_string())?;
@@ -78,6 +85,70 @@ pub fn parse(content: &str) -> Result<ModDescriptor, String> {
         provides,
         fingerprint: Default::default(),
     })
+}
+
+/// Escapes literal control bytes (0x00–0x1F) found inside JSON string literals
+/// as `\uXXXX`. Outside strings bytes are copied as-is. Tracks backslash
+/// escapes so escaped quotes do not toggle the string state.
+fn sanitize_control_chars_in_strings(content: &str) -> std::borrow::Cow<'_, str> {
+    let mut needs_escape = false;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in content.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                value if (value as u32) < 0x20 => {
+                    needs_escape = true;
+                    break;
+                }
+                _ => {}
+            }
+        } else if ch == '"' {
+            in_string = true;
+        }
+    }
+    if !needs_escape {
+        return std::borrow::Cow::Borrowed(content);
+    }
+
+    let mut output = String::with_capacity(content.len() + 16);
+    in_string = false;
+    escaped = false;
+    for ch in content.chars() {
+        if in_string {
+            if escaped {
+                output.push(ch);
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => {
+                    output.push('\\');
+                    escaped = true;
+                }
+                '"' => {
+                    output.push('"');
+                    in_string = false;
+                }
+                value if (value as u32) < 0x20 => {
+                    output.push_str(&format!("\\u{:04x}", value as u32));
+                }
+                value => output.push(value),
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            output.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(output)
 }
 
 fn text_field(object: &JsonObject, key: &str) -> Option<String> {
@@ -244,5 +315,33 @@ mod tests {
         assert_eq!(mod_info.name, "only-id");
         assert_eq!(mod_info.version, "unknown");
         assert!(mod_info.authors.is_empty());
+    }
+
+    #[test]
+    fn lenient_newlines_inside_strings_are_preserved() {
+        let raw = "{\n  \"schemaVersion\": 1,\n  \"id\": \"lenient\",\n  \"version\": \"1.0\",\n  \"description\": \"line one\nline two\ttabbed\",\n  \"authors\": [\"Traben\"]\n}";
+        let mod_info = parse(raw).expect("lenient fabric.mod.json must parse");
+        assert_eq!(mod_info.id, "lenient");
+        assert_eq!(
+            mod_info.description.as_deref(),
+            Some("line one\nline two\ttabbed")
+        );
+    }
+
+    #[test]
+    fn escaped_quotes_and_unicode_are_not_corrupted() {
+        let raw = "{\"id\":\"quoted\",\"description\":\"say \\\"hi\\\"\\nи привет\nещё\"}";
+        let mod_info = parse(raw).expect("must parse");
+        assert_eq!(
+            mod_info.description.as_deref(),
+            Some("say \"hi\"\nи привет\nещё")
+        );
+    }
+
+    #[test]
+    fn control_chars_outside_strings_remain_errors() {
+        assert!(parse("{\"id\":\"x\",\u{0001}}").is_err());
+        assert!(parse("{\"id\":\"x\"} \u{0001}").is_err());
+        assert!(parse("{\"id\":\"x\",}").is_err());
     }
 }

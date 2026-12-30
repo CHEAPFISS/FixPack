@@ -21,7 +21,7 @@ use crate::domain::version::{parse_fabric_range, parse_maven_range};
 const MAX_NESTING_DEPTH: usize = 5;
 const MAX_NESTED_JAR_SIZE: u64 = 128 * 1024 * 1024;
 const MAX_METADATA_SIZE: u64 = 16 * 1024 * 1024;
-const JAR_CACHE_VERSION: u32 = 4;
+const JAR_CACHE_VERSION: u32 = 6;
 
 #[derive(Debug)]
 pub enum JarError {
@@ -82,7 +82,7 @@ fn read_jar_from_file<R: Read + Seek>(
 ) -> Result<JarContents, JarError> {
     let mut archive = ZipArchive::new(file).map_err(|e| JarError::Unreadable(e.to_string()))?;
 
-    let (top, paths) = read_own_mods(&mut archive, preferred_loader, neoforge_47)?;
+    let (top, paths, manifest) = read_own_mods(&mut archive, preferred_loader, neoforge_47)?;
     let mut nested = Vec::new();
     if !paths.is_empty() {
         collect_nested(
@@ -97,11 +97,54 @@ fn read_jar_from_file<R: Read + Seek>(
     }
 
     if top.is_empty() && nested.is_empty() {
+        // Language providers and libraries carry no mod metadata and are not
+        // mods; Forge/FML skips them by MANIFEST `FMLModType`.
+        if manifest.as_deref().is_some_and(manifest_is_non_mod_type) {
+            return Ok(JarContents { top, nested });
+        }
         return Err(JarError::Unidentified(
             "нет fabric.mod.json, META-INF/mods.toml или вложенных модов".to_string(),
         ));
     }
     Ok(JarContents { top, nested })
+}
+
+/// Forge/FML `FMLModType` values other than the default `MOD`
+/// (`IModFile.Type`: LIBRARY, GAMELIBRARY, LANGPROVIDER).
+fn manifest_is_non_mod_type(manifest: &str) -> bool {
+    manifest_header(manifest, "FMLModType").is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_uppercase().as_str(),
+            "LIBRARY" | "GAMELIBRARY" | "LANGPROVIDER"
+        )
+    })
+}
+
+fn manifest_header(manifest: &str, header: &str) -> Option<String> {
+    let normalized = manifest.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    for line in normalized.lines() {
+        if let Some(continuation) = line.strip_prefix(' ') {
+            if let Some(last) = lines.last_mut() {
+                last.push_str(continuation);
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    lines.into_iter().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().eq_ignore_ascii_case(header) {
+            let value = value.trim();
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            }
+        } else {
+            None
+        }
+    })
 }
 
 fn jar_cache_path(
@@ -306,13 +349,13 @@ fn write_cached_jar(path: &Path, contents: &JarContents) {
     }
 }
 
-/// Reads the archive's own metadata once and returns its mods plus the nested
-/// jar paths the loader will actually load.
+/// Reads the archive's own metadata once and returns its mods, the nested jar
+/// paths the loader will actually load, and the raw `MANIFEST.MF` (if any).
 fn read_own_mods<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     preferred_loader: Option<LoaderKind>,
     neoforge_47: bool,
-) -> Result<(Vec<ModDescriptor>, Vec<String>), JarError> {
+) -> Result<(Vec<ModDescriptor>, Vec<String>, Option<String>), JarError> {
     let fabric_content = read_entry_text(archive, "fabric.mod.json")?;
     let neoforge_toml = read_entry_text(archive, "META-INF/neoforge.mods.toml")?;
     let legacy_toml = read_entry_text(archive, "META-INF/mods.toml")?;
@@ -339,7 +382,7 @@ fn read_own_mods<R: Read + Seek>(
     }
     let meta_text = read_entry_text(archive, "META-INF/jarjar/metadata.json")?;
     let paths = nested_jar_paths(archive, fabric_content.as_deref(), meta_text.as_deref());
-    Ok((top, paths))
+    Ok((top, paths, manifest))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -526,7 +569,7 @@ fn collect_nested<R: Read + Seek>(
             format!("{prefix}!/{path}")
         };
 
-        let inner_paths = if let Ok((descriptors, inner_paths)) =
+        let inner_paths = if let Ok((descriptors, inner_paths, _)) =
             read_own_mods(&mut nested_archive, preferred_loader, neoforge_47)
         {
             for descriptor in descriptors {
@@ -731,33 +774,9 @@ fn read_entry_text<R: Read + Seek>(
     }
 }
 
-/// Unfolds `MANIFEST.MF` continuation lines (leading space) and returns the
-/// `Implementation-Version` header used for `${file.jarVersion}`.
+/// Returns the `Implementation-Version` header used for `${file.jarVersion}`.
 fn manifest_implementation_version(manifest: &str) -> Option<String> {
-    let normalized = manifest.replace("\r\n", "\n").replace('\r', "\n");
-    let mut lines: Vec<String> = Vec::new();
-    for line in normalized.lines() {
-        if let Some(continuation) = line.strip_prefix(' ') {
-            if let Some(last) = lines.last_mut() {
-                last.push_str(continuation);
-            }
-        } else {
-            lines.push(line.to_string());
-        }
-    }
-    lines.into_iter().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        if key.trim().eq_ignore_ascii_case("Implementation-Version") {
-            let value = value.trim();
-            if value.is_empty() {
-                None
-            } else {
-                Some(value.to_string())
-            }
-        } else {
-            None
-        }
-    })
+    manifest_header(manifest, "Implementation-Version")
 }
 
 #[cfg(test)]
@@ -853,6 +872,30 @@ mod tests {
     }
 
     #[test]
+    fn non_mod_fml_manifest_types_are_skipped_silently() {
+        for fml_type in ["LANGPROVIDER", "LIBRARY", "GAMELIBRARY"] {
+            let manifest = format!("Manifest-Version: 1.0\nFMLModType: {fml_type}\n");
+            let bytes = test_jar(&[
+                ("META-INF/MANIFEST.MF", manifest.as_str()),
+                ("META-INF/jarjar/metadata.json", r#"{"jars":[]}"#),
+            ]);
+            let contents =
+                read_jar_from_file(Cursor::new(bytes), Some(LoaderKind::Forge), false).unwrap();
+            assert!(contents.top.is_empty(), "fml_type {fml_type}");
+            assert!(contents.nested.is_empty(), "fml_type {fml_type}");
+        }
+
+        let bytes = test_jar(&[(
+            "META-INF/MANIFEST.MF",
+            "Manifest-Version: 1.0\nImplementation-Version: 1.0\n",
+        )]);
+        assert!(matches!(
+            read_jar_from_file(Cursor::new(bytes), Some(LoaderKind::Forge), false),
+            Err(JarError::Unidentified(_))
+        ));
+    }
+
+    #[test]
     fn caches_jar_metadata_by_content_sha1() {
         let temp = tempfile::tempdir().unwrap();
         let jar_path = temp.path().join("example.jar");
@@ -890,7 +933,7 @@ mod tests {
             Some(false)
         );
         let cached = fs::read_to_string(&cache_path).unwrap();
-        assert!(cached.contains("\"cacheVersion\":4"));
+        assert!(cached.contains("\"cacheVersion\":6"));
         assert!(cached.contains("\"environment\":\"client\""));
         assert!(cached.contains("\"langKeys\":[\"item.example.lang_key\"]"));
 
@@ -899,10 +942,9 @@ mod tests {
         let cached_result = read_jar(&jar_path, None, false, Some(&cache_dir)).unwrap();
         assert_eq!(cached_result.top[0].name, "From Cache");
 
-        // An older cache (version 3 without the NeoForge-era classification)
-        // is ignored and rewritten.
+        // An older cache (version 5) is ignored and rewritten.
         let stale = cached
-            .replace("\"cacheVersion\":4", "\"cacheVersion\":3")
+            .replace("\"cacheVersion\":6", "\"cacheVersion\":5")
             .replace("Cached Example", "Old Cache");
         assert_ne!(stale, cached);
         fs::write(&cache_path, stale).unwrap();
@@ -914,7 +956,7 @@ mod tests {
         );
         assert!(fs::read_to_string(&cache_path)
             .unwrap()
-            .contains("\"cacheVersion\":4"));
+            .contains("\"cacheVersion\":6"));
 
         // A corrupt cache file is ignored and rewritten from the jar.
         fs::write(&cache_path, "broken").unwrap();

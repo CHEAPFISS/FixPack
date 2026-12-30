@@ -151,9 +151,13 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
   папка с jar-файлами. `.mrpack` и CurseForge zip распознаются, но пока возвращают
   понятную ошибку «следующий этап».
 - Парсеры `fabric.mod.json` (`depends`, `recommends`, `suggests`, `breaks`, `conflicts`,
-  `provides`) и `mods.toml` (`[[mods]]`, `[[dependencies.<id>]]`, подстановка
-  `${file.jarVersion}` из `MANIFEST.MF`; `META-INF/neoforge.mods.toml` — NeoForge,
-  `META-INF/mods.toml` классифицируется по загрузчику сборки).
+  `provides`; ленивый разбор control chars внутри JSON-строк — совместимость с Gson/Fabric
+  Loader) и `mods.toml` (`[[mods]]`, `[[dependencies.<id>]]`, подстановка
+  `${file.jarVersion}` из `MANIFEST.MF`; приоритет `type` над `mandatory=false`, `provides`
+  алиасы толерантно строка/массив, `authors` строка ИЛИ массив;
+  `META-INF/neoforge.mods.toml` — NeoForge, `META-INF/mods.toml` классифицируется по
+  загрузчику сборки). Jar с `FMLModType: LANGPROVIDER`/`LIBRARY`/`GAMELIBRARY` в
+  `MANIFEST.MF` и без своих метаданных молча пропускается (не мод, не `UnidentifiedJar`).
 - Jar-in-Jar: Fabric `jars[].file` / `META-INF/jars/*.jar`, NeoForge
   `META-INF/jarjar/metadata.json` (`jars[].path`) с рекурсией до 5 уровней. Вложенные моды
   закрывают зависимости (по id и `provides`), но не показываются узлами графа: ребро идёт
@@ -166,7 +170,9 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
   Minecraft 1.21.1 учтена `VersionSupportMatrix` для `minecraft` 1.21 и `neoforge`
   21.0.166 и Fabric-предикаты (`>=`, `<`, `^`, `~`, `x`-wildcard, `||`, `!=`).
 - Анализ: missing dependency, version mismatch, declared incompatible/discouraged,
-  duplicate modId, loader mismatch, неопознанные/нечитаемые jar.
+  duplicate modId, loader mismatch, неопознанные/нечитаемые jar. Sinytra Connector
+  (`connectormod`) подавляет `loaderMismatch` для Fabric-модов в Forge/NeoForge-сборке;
+  `mixinextras` в Fabric-сборке — builtin с неизвестной версией (`satisfied = None`).
 - Индекс предметов/рецептов: export-мод (`tools/fixpack-export/`, Gradle multi-project
   `common` + NeoForge 1.20.1/1.21.1, wrapper, CI-джоба `export-mod`, команда
   `/fixpack export`) пишет `fixpack-index.json` (снимок данных на серверном потоке,
@@ -285,7 +291,9 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
 - Кэш по SHA-1 есть для разобранного `fixpack-index.json` (`cacheVersion: 2` +
   `schemaVersion`, ошибки кэша игнорируются, лимит файла 128 МиБ, `<app-cache>/fixpack/index/`)
   и для метаданных jar с вложенными модами (`<app-cache>/fixpack/jars/<sha1>-<loader>.json`,
-  `cacheVersion: 4` (v1 без lang-ключей, v2 без `environment`/старой классификации `mods.toml` и v3 без эры NeoForge пересчитываются), ключ включает предпочитаемый загрузчик и эру NeoForge (`neoforge`/`neoforge-47`); нечитаемые/неопознанные jar
+  `cacheVersion: 6` (v1 без lang-ключей, v2 без `environment`/старой классификации
+  `mods.toml`, v3 без эры NeoForge, v4 без фиксов парсеров `mods.toml`/`fabric.mod.json`,
+  v5 без толерантного `provides` пересчитываются), ключ включает предпочитаемый загрузчик и эру NeoForge (`neoforge`/`neoforge-47`); нечитаемые/неопознанные jar
   не кэшируются, ошибки кэша игнорируются). Кэша самих скачанных jar по sha1 нет.
 - Export-мод собирается через Gradle wrapper (`./gradlew build` из `tools/fixpack-export/`)
   и CI-джобу `export-mod` (JDK 17/21, артефакты jar); первая сборка требует сети.
@@ -299,8 +307,13 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
   а в NeoForge 20.2+/21.x мод только с зависимостью `forge` — это Forge-мод и даёт
   `loaderMismatch`; в Fabric-сборке голый `mods.toml` даёт NeoForge; при неизвестном
   загрузчике Forge определяет только зависимость `modId = "forge"`), `loaderMismatch`
-  работает между Forge/NeoForge/Fabric; builtin `forge` в NeoForge-сборке алиас на версию
-  `neoforge` только для 47.x (1.20.1), в 20.2+/21.x не проверяется.
+  работает между Forge/NeoForge/Fabric (кроме Fabric-модов при установленном Sinytra
+  Connector `connectormod` в Forge/NeoForge-сборке); builtin `forge` в NeoForge-сборке
+  алиас на версию `neoforge` только для 47.x (1.20.1), в 20.2+/21.x не проверяется.
+- В Fabric-сборке `mixinextras` считается встроенным в Fabric Loader (>=0.15) с
+  неизвестной версией: несоответствие диапазона не проверяется (`satisfied = None`), а
+  отсутствие mixinextras даёт «проверить нельзя», не `missingDependency` (осознанное
+  ограничение для Fabric Loader <0.15).
 - `conflicts` в Fabric трактуется как несовместимость по диапазону версий.
 - Собственные зависимости вложенных (Jar-in-Jar / JarJar) модов не проверяются;
   вложенность глубже 5 уровней и jar-ы больше 128 МБ пропускаются.

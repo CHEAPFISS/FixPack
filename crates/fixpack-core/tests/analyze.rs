@@ -174,6 +174,350 @@ fn fabric_instance_reports_all_issue_kinds() {
 }
 
 #[test]
+fn forge_mandatory_false_is_optional_and_no_missing_dependency() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("ForgeOptional");
+    fs::create_dir_all(&instance).unwrap();
+    write_instance(
+        &instance,
+        r#"{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.minecraftforge","version":"47.4.20"}"#,
+    );
+    let mods_dir = instance.join("minecraft/mods");
+    write_jar(
+        &mods_dir.join("delightful.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "delightful"
+version = "1.0.0"
+displayName = "Delightful"
+
+[[dependencies.delightful]]
+modId = "forge"
+mandatory = true
+versionRange = "[47,)"
+
+[[dependencies.delightful]]
+modId = "minecraft"
+mandatory = true
+versionRange = "[1.20.1,1.20.2)"
+
+[[dependencies.delightful]]
+modId = "collectorsreap"
+mandatory = false
+versionRange = "[1.5,)"
+
+[[dependencies.delightful]]
+modId = "fmextension_audio"
+mandatory = false
+versionRange = "[99999.0 §cFancyMenu v3+ does not support the audio extension.§r]"
+
+[[dependencies.delightful]]
+modId = "missing_required"
+mandatory = true
+versionRange = "[1.0,)"
+"#,
+        )],
+    );
+
+    let analysis = load_and_analyze(&instance).unwrap();
+    let mod_node = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "delightful")
+        .unwrap();
+    let kind = |dep_id: &str| {
+        mod_node
+            .dependencies
+            .iter()
+            .find(|dep| dep.mod_id == dep_id)
+            .map(|dep| dep.kind)
+            .unwrap()
+    };
+    assert_eq!(kind("collectorsreap"), DependencyKind::Optional);
+    assert_eq!(kind("fmextension_audio"), DependencyKind::Optional);
+    assert_eq!(kind("missing_required"), DependencyKind::Required);
+    let missing: Vec<&str> = analysis
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == IssueKind::MissingDependency)
+        .map(|issue| issue.message.as_str())
+        .collect();
+    assert_eq!(missing.len(), 1, "got {missing:?}");
+    assert!(missing[0].contains("missing_required"));
+}
+
+#[test]
+fn mods_toml_provides_aliases_resolve_dependencies() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("ForgeProvides");
+    fs::create_dir_all(&instance).unwrap();
+    write_instance(
+        &instance,
+        r#"{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.minecraftforge","version":"47.4.20"}"#,
+    );
+    let mods_dir = instance.join("minecraft/mods");
+    write_jar(
+        &mods_dir.join("fabric-api.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "fabric_api"
+version = "0.92.6"
+provides = ["fabric", "fabric-api"]
+"#,
+        )],
+    );
+    write_jar(
+        &mods_dir.join("bclib.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "bclib"
+version = "1.0.0"
+
+[[dependencies.bclib]]
+modId = "fabric"
+mandatory = true
+versionRange = "[0.83.0,)"
+"#,
+        )],
+    );
+
+    let analysis = load_and_analyze(&instance).unwrap();
+    assert!(
+        analysis
+            .issues
+            .iter()
+            .all(|issue| issue.kind != IssueKind::MissingDependency),
+        "got {:?}",
+        analysis.issues
+    );
+    let bclib = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "bclib")
+        .unwrap();
+    let dep = bclib
+        .dependencies
+        .iter()
+        .find(|dep| dep.mod_id == "fabric")
+        .unwrap();
+    assert_eq!(dep.satisfied, Some(true));
+}
+
+#[test]
+fn connector_mod_suppresses_fabric_loader_mismatch_in_forge_pack() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("ConnectorPack");
+    fs::create_dir_all(&instance).unwrap();
+    write_instance(
+        &instance,
+        r#"{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.minecraftforge","version":"47.4.20"}"#,
+    );
+    let mods_dir = instance.join("minecraft/mods");
+    write_jar(
+        &mods_dir.join("connector.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "connectormod"
+version = "1.0.0"
+"#,
+        )],
+    );
+    write_jar(
+        &mods_dir.join("fabric-mod.jar"),
+        &[(
+            "fabric.mod.json",
+            r#"{"id":"fabricmod","name":"Fabric Mod","version":"1.0.0"}"#,
+        )],
+    );
+    write_jar(
+        &mods_dir.join("neo-intruder.jar"),
+        &[(
+            "META-INF/neoforge.mods.toml",
+            r#"
+[[mods]]
+modId = "neointruder"
+version = "1.0.0"
+
+[[dependencies.neointruder]]
+modId = "neoforge"
+type = "required"
+versionRange = "[21,)"
+"#,
+        )],
+    );
+
+    let analysis = load_and_analyze(&instance).unwrap();
+    let mismatch_mods: Vec<&str> = analysis
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == IssueKind::LoaderMismatch)
+        .flat_map(|issue| issue.mod_keys.iter())
+        .filter_map(|key| {
+            analysis
+                .mods
+                .iter()
+                .find(|node| &node.key == key)
+                .map(|node| node.mod_id.as_str())
+        })
+        .collect();
+    assert!(!mismatch_mods.contains(&"fabricmod"));
+    assert!(mismatch_mods.contains(&"neointruder"));
+
+    // Connector only works Fabric -> Forge/NeoForge: in a Fabric pack a
+    // NeoForge mod is still a mismatch even if connectormod is present.
+    let fabric_pack = temp.path().join("FabricWithConnector");
+    fs::create_dir_all(&fabric_pack).unwrap();
+    write_instance(
+        &fabric_pack,
+        r#"{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.fabricmc.fabric-loader","version":"0.16.10"}"#,
+    );
+    let fabric_mods = fabric_pack.join("minecraft/mods");
+    write_jar(
+        &fabric_mods.join("connector.jar"),
+        &[(
+            "META-INF/mods.toml",
+            r#"
+[[mods]]
+modId = "connectormod"
+version = "1.0.0"
+"#,
+        )],
+    );
+    write_jar(
+        &fabric_mods.join("neo-intruder.jar"),
+        &[(
+            "META-INF/neoforge.mods.toml",
+            r#"
+[[mods]]
+modId = "neointruder"
+version = "1.0.0"
+"#,
+        )],
+    );
+    let fabric_analysis = load_and_analyze(&fabric_pack).unwrap();
+    assert!(fabric_analysis.issues.iter().any(|issue| {
+        issue.kind == IssueKind::LoaderMismatch
+            && issue
+                .mod_keys
+                .iter()
+                .any(|key| key.starts_with("neo-intruder.jar#"))
+    }));
+}
+
+#[test]
+fn fabric_loader_bundles_mixinextras_builtin_only_in_fabric_pack() {
+    // Fabric pack: lithium needs mixinextras >=0.5.5, ModernFix bundles 0.5.4;
+    // Fabric Loader's built-in MixinExtras must win with satisfied = None.
+    let temp = tempfile::tempdir().unwrap();
+    let fabric_instance = temp.path().join("FabricMix");
+    fs::create_dir_all(&fabric_instance).unwrap();
+    write_instance(
+        &fabric_instance,
+        r#"{"uid":"net.minecraft","version":"26.3"},{"uid":"net.fabricmc.fabric-loader","version":"0.19.5"}"#,
+    );
+    let mods_dir = fabric_instance.join("minecraft/mods");
+    let nested = jar_bytes(&[(
+        "fabric.mod.json",
+        &br#"{"id":"mixinextras","name":"MixinExtras","version":"0.5.4"}"#[..],
+    )]);
+    write_raw(
+        &mods_dir.join("modernfix.jar"),
+        &[
+            (
+                "fabric.mod.json",
+                br#"{"id":"modernfix","name":"ModernFix","version":"1.0.0","jars":[{"file":"META-INF/jars/mixinextras.jar"}]}"#,
+            ),
+            ("META-INF/jars/mixinextras.jar", &nested),
+        ],
+    );
+    write_jar(
+        &mods_dir.join("lithium.jar"),
+        &[(
+            "fabric.mod.json",
+            r#"{"id":"lithium","name":"Lithium","version":"1.0.0","depends":{"mixinextras":">=0.5.5"}}"#,
+        )],
+    );
+    let analysis = load_and_analyze(&fabric_instance).unwrap();
+    assert!(
+        analysis
+            .issues
+            .iter()
+            .all(|issue| issue.kind != IssueKind::VersionMismatch),
+        "got {:?}",
+        analysis.issues
+    );
+    let lithium = analysis
+        .mods
+        .iter()
+        .find(|node| node.mod_id == "lithium")
+        .unwrap();
+    let dep = lithium
+        .dependencies
+        .iter()
+        .find(|dep| dep.mod_id == "mixinextras")
+        .unwrap();
+    assert!(dep.builtin);
+    assert_eq!(dep.satisfied, None);
+
+    // NeoForge pack: mixinextras is not a builtin; bundled 0.5.4 still reports mismatch.
+    let neo_instance = temp.path().join("NeoMix");
+    fs::create_dir_all(&neo_instance).unwrap();
+    write_instance(
+        &neo_instance,
+        r#"{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1.268"}"#,
+    );
+    let neo_mods = neo_instance.join("minecraft/mods");
+    write_raw(
+        &neo_mods.join("modernfix.jar"),
+        &[
+            (
+                "META-INF/neoforge.mods.toml",
+                br#"[[mods]]
+modId = "modernfix"
+version = "1.0.0"
+"#,
+            ),
+            (
+                "META-INF/jarjar/metadata.json",
+                br#"{"jars":[{"identifier":{"group":"x","artifact":"mixinextras"},"version":{"range":"[0.5.4,)"},"path":"META-INF/jarjar/mixinextras.jar"}]}"#,
+            ),
+            ("META-INF/jarjar/mixinextras.jar", &nested),
+        ],
+    );
+    write_jar(
+        &neo_mods.join("lithium.jar"),
+        &[(
+            "META-INF/neoforge.mods.toml",
+            r#"
+[[mods]]
+modId = "lithium"
+version = "1.0.0"
+
+[[dependencies.lithium]]
+modId = "mixinextras"
+type = "required"
+versionRange = "[0.5.5,)"
+"#,
+        )],
+    );
+    let neo_analysis = load_and_analyze(&neo_instance).unwrap();
+    let mismatch = neo_analysis
+        .issues
+        .iter()
+        .find(|issue| issue.kind == IssueKind::VersionMismatch)
+        .expect("NeoForge must still report mixinextras version mismatch");
+    assert!(mismatch.message.contains("mixinextras"));
+}
+
+#[test]
 fn neoforge_instance_and_loader_mismatch() {
     let temp = tempfile::tempdir().unwrap();
     let instance = temp.path().join("NeoPack");
