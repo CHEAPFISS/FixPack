@@ -1446,6 +1446,11 @@ mod tests {
         let mut book = valid_book();
         book.chapters[0].images.push(ChapterImage {
             id: Some(hex(0x3001)),
+            image: None,
+            x: None,
+            y: None,
+            width: None,
+            height: None,
             raw: RawCompound::new(),
         });
         book.reward_tables.push(RewardTable {

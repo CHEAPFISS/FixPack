@@ -442,6 +442,11 @@ export interface QuestLink {
 
 export interface ChapterImage {
   id: HexId | null;
+  image: string | null;
+  x: number | null;
+  y: number | null;
+  width: number | null;
+  height: number | null;
   raw: RawCompound;
 }
 

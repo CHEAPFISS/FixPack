@@ -36,7 +36,9 @@ import {
   collectUsedIds,
   createChapter,
   createChapterGroup,
+  createChapterImage,
   createQuest,
+  createQuestLink,
   createReward,
   createTask,
   defaultItemTaskFields,
@@ -53,6 +55,7 @@ import {
   nextChapterOrderIndex,
   questDisplayTitle,
   questEditorReducer,
+  questRefFromId,
   initialQuestEditorState,
   removeChapter,
   removeChapterGroup,
@@ -67,11 +70,13 @@ import {
 } from "../lib/questEditor";
 import type {
   Chapter,
+  ChapterImage,
   LoadedQuestBook,
   Quest,
   QuestBackupInfo,
   QuestBook,
   QuestIssue,
+  QuestLink,
   QuestReward,
   QuestRewardKind,
   QuestSavePreview,
@@ -369,17 +374,19 @@ function CommitNumberInput({ value, onCommit, step = 1 }: CommitNumberInputProps
   );
 }
 
-interface CommitOptionalPositiveNumberInputProps {
+interface CommitOptionalNumberInputProps {
   value: number | null;
   onCommit: (value: number | null) => void;
   placeholder?: string;
+  positiveOnly?: boolean;
 }
 
-function CommitOptionalPositiveNumberInput({
+function CommitOptionalNumberInput({
   value,
   onCommit,
   placeholder,
-}: CommitOptionalPositiveNumberInputProps) {
+  positiveOnly = false,
+}: CommitOptionalNumberInputProps) {
   const propValue = value !== null ? String(value) : "";
   const [draft, setDraft] = useState(propValue);
   const [error, setError] = useState<string | null>(null);
@@ -411,11 +418,13 @@ function CommitOptionalPositiveNumberInput({
             return;
           }
           const parsed = Number(trimmed);
-          if (Number.isFinite(parsed) && parsed > 0) {
+          if (Number.isFinite(parsed) && (!positiveOnly || parsed > 0)) {
             setError(null);
             onCommit(parsed);
           } else {
-            setError("Введите положительное число");
+            setError(
+              positiveOnly ? "Введите положительное число" : "Введите число",
+            );
           }
         }}
         onKeyDown={(event) => {
@@ -838,6 +847,39 @@ function ChapterInspector({
 }: ChapterInspectorProps) {
   const update = (updater: (current: Chapter) => Chapter) =>
     onChange(updateChapter(book, chapter.id, updater));
+  const [linkQuery, setLinkQuery] = useState("");
+  const [linkTarget, setLinkTarget] = useState("");
+  const allQuests = useMemo(() => {
+    const items: Array<{ id: string; title: string; chapter: string }> = [];
+    for (const item of book.chapters) {
+      const chapterTitle = chapterDisplayTitle(book, item);
+      for (const quest of item.quests) {
+        items.push({
+          id: quest.id,
+          title: questDisplayTitle(book, quest),
+          chapter: chapterTitle,
+        });
+      }
+    }
+    return items;
+  }, [book]);
+  const knownQuestIds = useMemo(
+    () => new Set(allQuests.map((item) => item.id.toUpperCase())),
+    [allQuests],
+  );
+  const filteredQuests = useMemo(() => {
+    const needle = linkQuery.trim().toLowerCase();
+    return allQuests
+      .filter(
+        (item) =>
+          needle.length === 0 ||
+          item.title.toLowerCase().includes(needle) ||
+          item.id.toLowerCase().includes(needle) ||
+          item.chapter.toLowerCase().includes(needle),
+      )
+      .sort((a, b) => a.title.localeCompare(b.title, "ru"))
+      .slice(0, 80);
+  }, [allQuests, linkQuery]);
   const currentGroup = groupKeyOf(chapter.group);
   const groups: Array<{ id: string; title: string }> = [
     { id: "", title: "Без группы" },
@@ -848,6 +890,75 @@ function ChapterInspector({
   ];
   if (currentGroup && !groups.some((group) => group.id === currentGroup)) {
     groups.push({ id: currentGroup, title: `${currentGroup} (нет в книге)` });
+  }
+
+  function handleAddQuestLink() {
+    if (!linkTarget) {
+      return;
+    }
+    const used = collectUsedIds(book);
+    const id = generateHexId(
+      used,
+      `quest-link-new:${chapter.id}:${Date.now()}:${Math.random()}`,
+    );
+    const maxX = chapter.questLinks.length
+      ? Math.max(
+          ...chapter.questLinks.map((link) => rawNumber(link.raw, "x") ?? 0),
+        )
+      : -1;
+    const link = createQuestLink(id, linkTarget, maxX + 1, 0);
+    update((current) => ({
+      ...current,
+      questLinks: [...current.questLinks, link],
+    }));
+    setLinkTarget("");
+  }
+
+  function updateLink(index: number, updater: (link: QuestLink) => QuestLink) {
+    update((current) => ({
+      ...current,
+      questLinks: current.questLinks.map((link, itemIndex) =>
+        itemIndex === index ? updater(link) : link,
+      ),
+    }));
+  }
+
+  function removeLink(index: number) {
+    update((current) => ({
+      ...current,
+      questLinks: current.questLinks.filter(
+        (_, itemIndex) => itemIndex !== index,
+      ),
+    }));
+  }
+
+  function handleAddImage() {
+    const used = collectUsedIds(book);
+    const id = generateHexId(
+      used,
+      `image-new:${chapter.id}:${Date.now()}:${Math.random()}`,
+    );
+    const image = createChapterImage(id);
+    update((current) => ({ ...current, images: [...current.images, image] }));
+  }
+
+  function updateImage(
+    index: number,
+    updater: (image: ChapterImage) => ChapterImage,
+  ) {
+    update((current) => ({
+      ...current,
+      images: current.images.map((image, itemIndex) =>
+        itemIndex === index ? updater(image) : image,
+      ),
+    }));
+  }
+
+  function removeImage(index: number) {
+    update((current) => ({
+      ...current,
+      images: current.images.filter((_, itemIndex) => itemIndex !== index),
+    }));
   }
 
   return (
@@ -937,9 +1048,10 @@ function ChapterInspector({
             </label>
             <label className="quest-field">
               Размер квестов по умолчанию
-              <CommitOptionalPositiveNumberInput
+              <CommitOptionalNumberInput
                 value={chapter.defaultQuestSize}
                 placeholder="1.0"
+                positiveOnly
                 onCommit={(value) =>
                   update((current) => ({ ...current, defaultQuestSize: value }))
                 }
@@ -949,6 +1061,206 @@ function ChapterInspector({
           <div className="muted quest-chapter-hint">
             Имя файла задаётся при создании главы; переименование файла главы пока не
             поддерживается.
+          </div>
+        </section>
+
+        <section className="quest-section">
+          <h4>Ссылки на квесты ({chapter.questLinks.length})</h4>
+          {chapter.questLinks.length === 0 ? (
+            <div className="muted">Ссылок на квесты нет.</div>
+          ) : (
+            chapter.questLinks.map((link, index) => {
+              const targetId = link.linkedQuest.target;
+              const valid =
+                targetId !== null && knownQuestIds.has(targetId.toUpperCase());
+              const currentValue = (
+                targetId ?? link.linkedQuest.raw
+              ).toUpperCase();
+              const currentItem = allQuests.find(
+                (item) => item.id.toUpperCase() === currentValue,
+              );
+              const currentInFiltered = filteredQuests.some(
+                (item) => item.id.toUpperCase() === currentValue,
+              );
+              return (
+                <div className="quest-link-card" key={link.id}>
+                  <div className="quest-link-head">
+                    <span className="mono">{link.id}</span>
+                    {!valid && (
+                      <span className="quest-broken-badge">битая ссылка</span>
+                    )}
+                    <button
+                      type="button"
+                      className="icon-button quest-icon-small"
+                      title="Удалить ссылку"
+                      aria-label={`Удалить ссылку ${link.id}`}
+                      onClick={() => removeLink(index)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <label className="quest-field">
+                    Целевой квест
+                    <select
+                      value={currentValue}
+                      onChange={(event) =>
+                        updateLink(index, (current) => ({
+                          ...current,
+                          linkedQuest: questRefFromId(event.target.value),
+                        }))
+                      }
+                    >
+                      {currentValue === "" && (
+                        <option value="">— не выбрано —</option>
+                      )}
+                      {currentValue !== "" && !currentInFiltered && (
+                        <option value={currentValue}>
+                          {currentItem
+                            ? `${currentItem.title} · ${currentItem.chapter} · ${currentItem.id}`
+                            : `${link.linkedQuest.raw || currentValue} — нет в книге`}
+                        </option>
+                      )}
+                      {filteredQuests.map((item) => (
+                        <option key={item.id} value={item.id.toUpperCase()}>
+                          {item.title} · {item.chapter} · {item.id}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              );
+            })
+          )}
+          <label className="quest-field">
+            Поиск квеста
+            <input
+              type="search"
+              value={linkQuery}
+              placeholder="Название, глава или hex-ID…"
+              onChange={(event) => setLinkQuery(event.target.value)}
+            />
+          </label>
+          <div className="quest-add-row">
+            <select
+              className="select-input"
+              value={linkTarget}
+              onChange={(event) => setLinkTarget(event.target.value)}
+            >
+              <option value="">Выберите квест</option>
+              {filteredQuests.map((item) => (
+                <option key={item.id} value={item.id.toUpperCase()}>
+                  {item.title} · {item.chapter} · {item.id}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="btn"
+              disabled={!linkTarget}
+              onClick={handleAddQuestLink}
+            >
+              Добавить ссылку
+            </button>
+          </div>
+        </section>
+
+        <section className="quest-section">
+          <h4>Изображения ({chapter.images.length})</h4>
+          {chapter.images.length === 0 ? (
+            <div className="muted">Изображений нет.</div>
+          ) : (
+            chapter.images.map((image, index) => (
+              <div
+                className="quest-image-card"
+                key={image.id ?? `image-${index}`}
+              >
+                <div className="quest-link-head">
+                  <span className="mono">{image.id ?? "без id"}</span>
+                  <button
+                    type="button"
+                    className="icon-button quest-icon-small"
+                    title="Удалить изображение"
+                    aria-label="Удалить изображение"
+                    onClick={() => removeImage(index)}
+                  >
+                    ×
+                  </button>
+                </div>
+                <label className="quest-field">
+                  Изображение
+                  <CommitInput
+                    value={image.image ?? ""}
+                    placeholder="minecraft:textures/block/stone.png"
+                    onCommit={(value) =>
+                      updateImage(index, (current) => ({
+                        ...current,
+                        image: value.trim().length > 0 ? value.trim() : null,
+                      }))
+                    }
+                  />
+                </label>
+                <div className="quest-field-row">
+                  <label className="quest-field">
+                    X
+                    <CommitOptionalNumberInput
+                      value={image.x}
+                      placeholder="0"
+                      onCommit={(value) =>
+                        updateImage(index, (current) => ({ ...current, x: value }))
+                      }
+                    />
+                  </label>
+                  <label className="quest-field">
+                    Y
+                    <CommitOptionalNumberInput
+                      value={image.y}
+                      placeholder="0"
+                      onCommit={(value) =>
+                        updateImage(index, (current) => ({ ...current, y: value }))
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="quest-field-row">
+                  <label className="quest-field">
+                    Ширина
+                    <CommitOptionalNumberInput
+                      value={image.width}
+                      placeholder="1"
+                      positiveOnly
+                      onCommit={(value) =>
+                        updateImage(index, (current) => ({
+                          ...current,
+                          width: value,
+                        }))
+                      }
+                    />
+                  </label>
+                  <label className="quest-field">
+                    Высота
+                    <CommitOptionalNumberInput
+                      value={image.height}
+                      placeholder="1"
+                      positiveOnly
+                      onCommit={(value) =>
+                        updateImage(index, (current) => ({
+                          ...current,
+                          height: value,
+                        }))
+                      }
+                    />
+                  </label>
+                </div>
+              </div>
+            ))
+          )}
+          <div className="quest-add-row">
+            <button type="button" className="btn" onClick={handleAddImage}>
+              Добавить изображение
+            </button>
+          </div>
+          <div className="muted quest-chapter-hint">
+            Поворот и прочие поля изображения сохраняются в raw и здесь не редактируются.
           </div>
         </section>
       </fieldset>

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fixpack_core::domain::quest::{
-    Chapter, ChapterGroup, GroupRef, HexId, ItemStackValue, Quest, QuestBookProfile, QuestTaskKind,
-    QuestText,
+    Chapter, ChapterGroup, ChapterImage, GroupRef, HexId, ItemStackValue, Quest, QuestBookProfile,
+    QuestLink, QuestRef, QuestTaskKind, QuestText, RawCompound, RawTag,
 };
 use fixpack_core::{
     list_quest_backups, load_quest_book, preview_quest_book_save, restore_quest_backup,
@@ -147,6 +147,89 @@ fn move_quest_in_book(
         .expect("target chapter");
     book.chapters[target_index].quests.push(quest);
     book
+}
+
+const LINKS_CHAPTER_120: &str = r#"{
+	id: "2000000000000011"
+	group: ""
+	order_index: 0
+	filename: "links"
+	title: "Links Chapter"
+	quests: [
+		{
+			id: "3000000000000011"
+			x: 0.0d
+			y: 0.0d
+			title: "Linked Target"
+			tasks: []
+			rewards: []
+		}
+		{
+			id: "3000000000000012"
+			x: 1.0d
+			y: 0.0d
+			title: "Second Target"
+			tasks: []
+			rewards: []
+		}
+	]
+	quest_links: [
+		// first link comment
+		{
+			id: "5000000000000011"
+			linked_quest: "3000000000000011"
+			x: 0.0d
+			y: 1.0d
+			// link unknown field
+			unknown_link: "keep"
+		}
+		// between links
+		{
+			id: "5000000000000012"
+			linked_quest: "3000000000000012"
+			x: 2.0d
+			y: 1.0d
+		}
+		// after links
+	]
+}
+"#;
+
+const IMAGES_CHAPTER_120: &str = r#"{
+	id: "2000000000000021"
+	group: ""
+	order_index: 0
+	filename: "images"
+	title: "Images Chapter"
+	quests: []
+	images: [
+		// image comment
+		{
+			id: "6000000000000011"
+			image: "minecraft:textures/block/stone.png"
+			x: 1.0d
+			y: 2.0d
+			width: 3.0d
+			height: 4.0d
+			rotation: 15.0d
+			// unknown image field
+			unknown_image: "keep"
+		}
+	]
+	quest_links: []
+}
+"#;
+
+fn write_links_fixture(inst: &Path) {
+    let dir = quests_dir(inst);
+    write_file(&dir, "data.snbt", DATA_120);
+    write_file(&dir, "chapters/links.snbt", LINKS_CHAPTER_120);
+}
+
+fn write_images_fixture(inst: &Path) {
+    let dir = quests_dir(inst);
+    write_file(&dir, "data.snbt", DATA_120);
+    write_file(&dir, "chapters/images.snbt", IMAGES_CHAPTER_120);
 }
 
 const DATA_120: &str = r#"{
@@ -1139,6 +1222,290 @@ fn move_quest_conflicts_on_external_chapter_edit() {
             read_file(&dir, &format!("chapters/{other_file}")),
             other_original
         );
+        assert!(list_quest_backups(&inst).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn quest_links_add_change_target_and_remove_preserve_comments() {
+    let temp = tempfile::tempdir().unwrap();
+    let inst = make_instance(temp.path(), "QuestLinks", "1.20.1");
+    write_links_fixture(&inst);
+    let dir = quests_dir(&inst);
+    let loaded = load_quest_book(&inst).unwrap();
+    assert_eq!(loaded.book.chapters.len(), 1);
+    let chapter = &loaded.book.chapters[0];
+    assert_eq!(chapter.quest_links.len(), 2);
+    assert_eq!(
+        chapter.quest_links[0].id,
+        HexId::parse("5000000000000011").unwrap()
+    );
+    assert_eq!(
+        chapter.quest_links[0].linked_quest.target,
+        Some(HexId::parse("3000000000000011").unwrap())
+    );
+    assert_eq!(
+        chapter.quest_links[1].linked_quest.target,
+        Some(HexId::parse("3000000000000012").unwrap())
+    );
+
+    let mut book = loaded.book.clone();
+    // Удаляем первую ссылку, меняем цель второй и добавляем новую в конец.
+    book.chapters[0].quest_links.remove(0);
+    book.chapters[0].quest_links[0].linked_quest = QuestRef::parse_hex("3000000000000011");
+    book.chapters[0].quest_links.push(QuestLink {
+        id: HexId::parse("5000000000000013").unwrap(),
+        linked_quest: QuestRef::parse_hex("3000000000000012"),
+        raw: RawCompound::new()
+            .with_field("x", RawTag::Double(3.0))
+            .with_field("y", RawTag::Double(1.0)),
+    });
+
+    let snapshots = &loaded.metadata.file_snapshots;
+    let preview = preview_quest_book_save(&inst, &book, snapshots).unwrap();
+    assert_eq!(preview.changed_files, vec!["chapters/links.snbt"]);
+    assert!(preview.added_files.is_empty(), "{preview:?}");
+    assert!(preview.removed_files.is_empty(), "{preview:?}");
+    assert!(preview.conflicts.is_empty(), "{preview:?}");
+
+    let saved = save_quest_book(&inst, &book, snapshots).unwrap();
+    assert_eq!(saved.changed_files, vec!["chapters/links.snbt"]);
+    assert!(saved.removed_files.is_empty());
+    let text = read_file(&dir, "chapters/links.snbt");
+    assert!(text.contains("// first link comment"), "{text}");
+    assert!(text.contains("// between links"), "{text}");
+    assert!(text.contains("// after links"), "{text}");
+    assert!(!text.contains("5000000000000011"), "{text}");
+    assert!(!text.contains("unknown_link"), "{text}");
+    assert!(text.contains("5000000000000012"), "{text}");
+    assert!(text.contains("5000000000000013"), "{text}");
+    assert!(
+        text.contains("linked_quest: \"3000000000000011\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("linked_quest: \"3000000000000012\""),
+        "{text}"
+    );
+    let after_comments = text.find("// after links").unwrap();
+    let new_link_pos = text.find("5000000000000013").unwrap();
+    assert!(new_link_pos > after_comments, "{text}");
+
+    let mut snapshots = saved.reimported.metadata.file_snapshots.clone();
+    let reimported_links = &saved.reimported.book.chapters[0].quest_links;
+    assert_eq!(reimported_links.len(), 2);
+    assert_eq!(
+        reimported_links[0].id,
+        HexId::parse("5000000000000012").unwrap()
+    );
+    assert_eq!(
+        reimported_links[0].linked_quest.target,
+        Some(HexId::parse("3000000000000011").unwrap())
+    );
+    assert_eq!(
+        reimported_links[1].id,
+        HexId::parse("5000000000000013").unwrap()
+    );
+    assert_eq!(
+        reimported_links[1].linked_quest.target,
+        Some(HexId::parse("3000000000000012").unwrap())
+    );
+    assert_eq!(reimported_links[1].raw.get("x"), Some(&RawTag::Double(3.0)));
+    assert_eq!(reimported_links[1].raw.get("y"), Some(&RawTag::Double(1.0)));
+
+    // Повторное сохранение перечитанной книги ничего не меняет.
+    let noop = preview_quest_book_save(
+        &inst,
+        &saved.reimported.book,
+        &saved.reimported.metadata.file_snapshots,
+    )
+    .unwrap();
+    assert!(noop.changed_files.is_empty(), "{noop:?}");
+    assert!(noop.conflicts.is_empty(), "{noop:?}");
+
+    // Битая цель сохраняется без ошибки, валидация даёт BrokenReference.
+    let mut broken = saved.reimported.book.clone();
+    broken.chapters[0].quest_links[0].linked_quest = QuestRef::parse_hex("FFFFFFFFFFFFFFFE");
+    let broken_saved = save_quest_book(&inst, &broken, &snapshots).unwrap();
+    assert_eq!(broken_saved.changed_files, vec!["chapters/links.snbt"]);
+    assert!(
+        broken_saved.issues.iter().any(|issue| {
+            issue.kind == QuestIssueKind::BrokenReference
+                && issue.message.contains("FFFFFFFFFFFFFFFE")
+        }),
+        "{:?}",
+        broken_saved.issues
+    );
+    let broken_link = &broken_saved.reimported.book.chapters[0].quest_links[0];
+    assert_eq!(broken_link.linked_quest.raw, "FFFFFFFFFFFFFFFE");
+    assert_eq!(
+        broken_link.linked_quest.target,
+        Some(HexId::parse("FFFFFFFFFFFFFFFE").unwrap())
+    );
+    let broken_text = read_file(&dir, "chapters/links.snbt");
+    assert!(broken_text.contains("FFFFFFFFFFFFFFFE"), "{broken_text}");
+    snapshots = broken_saved.reimported.metadata.file_snapshots;
+    let noop = preview_quest_book_save(&inst, &broken_saved.reimported.book, &snapshots).unwrap();
+    assert!(noop.changed_files.is_empty(), "{noop:?}");
+}
+
+#[test]
+fn images_add_edit_remove_keep_unknown_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let inst = make_instance(temp.path(), "ChapterImages", "1.20.1");
+    write_images_fixture(&inst);
+    let dir = quests_dir(&inst);
+    let loaded = load_quest_book(&inst).unwrap();
+    let image = &loaded.book.chapters[0].images[0];
+    assert_eq!(image.id, Some(HexId::parse("6000000000000011").unwrap()));
+    assert_eq!(
+        image.image.as_deref(),
+        Some("minecraft:textures/block/stone.png")
+    );
+    assert_eq!(image.x, Some(1.0));
+    assert_eq!(image.y, Some(2.0));
+    assert_eq!(image.width, Some(3.0));
+    assert_eq!(image.height, Some(4.0));
+    assert_eq!(image.raw.get("rotation"), Some(&RawTag::Double(15.0)));
+
+    let mut book = loaded.book.clone();
+    let first = &mut book.chapters[0].images[0];
+    first.image = Some("minecraft:textures/block/oak_planks.png".to_string());
+    first.x = Some(5.5);
+    first.y = Some(-1.5);
+    first.width = Some(2.5);
+    first.height = None;
+    book.chapters[0].images.push(ChapterImage {
+        id: Some(HexId::parse("6000000000000012").unwrap()),
+        image: Some(String::new()),
+        x: Some(0.0),
+        y: Some(0.0),
+        width: Some(1.0),
+        height: Some(1.0),
+        raw: RawCompound::new().with_field("rotation", RawTag::Double(0.0)),
+    });
+
+    let snapshots = &loaded.metadata.file_snapshots;
+    let preview = preview_quest_book_save(&inst, &book, snapshots).unwrap();
+    assert_eq!(preview.changed_files, vec!["chapters/images.snbt"]);
+    assert!(preview.conflicts.is_empty(), "{preview:?}");
+
+    let saved = save_quest_book(&inst, &book, snapshots).unwrap();
+    assert_eq!(saved.changed_files, vec!["chapters/images.snbt"]);
+    let text = read_file(&dir, "chapters/images.snbt");
+    assert!(text.contains("// image comment"), "{text}");
+    assert!(text.contains("unknown_image: \"keep\""), "{text}");
+    assert!(text.contains("rotation: 15.0d"), "{text}");
+    assert!(
+        text.contains("minecraft:textures/block/oak_planks.png"),
+        "{text}"
+    );
+    assert!(text.contains("6000000000000012"), "{text}");
+    assert!(text.contains("width: 2.5d"), "{text}");
+    assert!(text.contains("rotation: 0.0d"), "{text}");
+
+    let mut images = saved.reimported.book.chapters[0].images.clone();
+    assert_eq!(images.len(), 2);
+    let edited = images.remove(0);
+    assert_eq!(edited.id, Some(HexId::parse("6000000000000011").unwrap()));
+    assert_eq!(
+        edited.image.as_deref(),
+        Some("minecraft:textures/block/oak_planks.png")
+    );
+    assert_eq!(edited.x, Some(5.5));
+    assert_eq!(edited.y, Some(-1.5));
+    assert_eq!(edited.width, Some(2.5));
+    assert_eq!(edited.height, None);
+    assert_eq!(edited.raw.get("rotation"), Some(&RawTag::Double(15.0)));
+    assert_eq!(
+        edited.raw.get("unknown_image"),
+        Some(&RawTag::String("keep".to_string()))
+    );
+    assert!(edited.raw.entries.iter().any(|entry| matches!(
+        entry,
+        fixpack_core::domain::quest::RawEntry::Comment(text) if text == "// unknown image field"
+    )));
+    let added = &images[0];
+    assert_eq!(added.id, Some(HexId::parse("6000000000000012").unwrap()));
+    assert_eq!(added.image.as_deref(), Some(""));
+    assert_eq!(added.x, Some(0.0));
+    assert_eq!(added.y, Some(0.0));
+    assert_eq!(added.width, Some(1.0));
+    assert_eq!(added.height, Some(1.0));
+    assert_eq!(added.raw.get("rotation"), Some(&RawTag::Double(0.0)));
+
+    let noop = preview_quest_book_save(
+        &inst,
+        &saved.reimported.book,
+        &saved.reimported.metadata.file_snapshots,
+    )
+    .unwrap();
+    assert!(noop.changed_files.is_empty(), "{noop:?}");
+    assert!(noop.conflicts.is_empty(), "{noop:?}");
+
+    // Удаление изображения: из списка выпадает только оно.
+    let mut removed_book = saved.reimported.book.clone();
+    removed_book.chapters[0]
+        .images
+        .retain(|image| image.id != Some(HexId::parse("6000000000000011").unwrap()));
+    let removed_saved = save_quest_book(
+        &inst,
+        &removed_book,
+        &saved.reimported.metadata.file_snapshots,
+    )
+    .unwrap();
+    assert_eq!(removed_saved.changed_files, vec!["chapters/images.snbt"]);
+    let removed_text = read_file(&dir, "chapters/images.snbt");
+    assert!(!removed_text.contains("6000000000000011"), "{removed_text}");
+    assert!(!removed_text.contains("unknown_image"), "{removed_text}");
+    assert!(removed_text.contains("6000000000000012"), "{removed_text}");
+    assert_eq!(removed_saved.reimported.book.chapters[0].images.len(), 1);
+    assert_eq!(
+        removed_saved.reimported.book.chapters[0].images[0].id,
+        Some(HexId::parse("6000000000000012").unwrap())
+    );
+}
+
+#[test]
+fn link_and_image_edits_conflict_on_external_chapter_edit() {
+    for scenario in ["links", "images"] {
+        let temp = tempfile::tempdir().unwrap();
+        let inst = make_instance(temp.path(), "LinkImageConflict", "1.20.1");
+        let (relative, fixture) = if scenario == "links" {
+            write_links_fixture(&inst);
+            ("chapters/links.snbt", LINKS_CHAPTER_120)
+        } else {
+            write_images_fixture(&inst);
+            ("chapters/images.snbt", IMAGES_CHAPTER_120)
+        };
+        let dir = quests_dir(&inst);
+        let loaded = load_quest_book(&inst).unwrap();
+        let mut book = loaded.book.clone();
+        if scenario == "links" {
+            book.chapters[0].quest_links[0].linked_quest = QuestRef::parse_hex("3000000000000012");
+        } else {
+            book.chapters[0].images[0].width = Some(9.0);
+        }
+
+        let external = fixture.replace("Chapter", "External Chapter");
+        assert_ne!(external, fixture);
+        fs::write(dir.join(relative), &external).unwrap();
+
+        let snapshots = &loaded.metadata.file_snapshots;
+        let preview = preview_quest_book_save(&inst, &book, snapshots).unwrap();
+        assert!(!preview.conflicts.is_empty(), "{scenario}: {preview:?}");
+        assert!(
+            preview
+                .conflicts
+                .iter()
+                .any(|message| message.contains(relative)),
+            "{scenario}: {preview:?}"
+        );
+        assert!(matches!(
+            save_quest_book(&inst, &book, snapshots),
+            Err(ImportError::QuestBookConflict(_))
+        ));
+        assert_eq!(read_file(&dir, relative), external);
         assert!(list_quest_backups(&inst).unwrap().is_empty());
     }
 }

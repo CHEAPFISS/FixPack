@@ -1460,6 +1460,42 @@ button {
   line-height: 1.4;
 }
 
+.quest-link-card,
+.quest-image-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.quest-link-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.quest-link-head .mono {
+  color: var(--text-dim);
+  font-size: 10.5px;
+}
+
+.quest-link-head .icon-button {
+  margin-left: auto;
+}
+
+.quest-broken-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(248, 113, 113, 0.16);
+  color: #fecaca;
+  white-space: nowrap;
+}
+
 .quest-group-title {
   font-size: 10.5px;
   text-transform: uppercase;

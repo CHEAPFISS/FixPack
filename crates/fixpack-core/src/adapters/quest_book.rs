@@ -1602,6 +1602,11 @@ fn map_chapter_image(entries: &[CompoundEntry]) -> Result<ChapterImage, String> 
     let id = parse_opt_hex(entries, "id")?;
     Ok(ChapterImage {
         id,
+        image: parse_opt_string(entries, "image")?,
+        x: parse_opt_f64(entries, "x")?,
+        y: parse_opt_f64(entries, "y")?,
+        width: parse_opt_f64(entries, "width")?,
+        height: parse_opt_f64(entries, "height")?,
         raw: raw_compound_from_entries(entries),
     })
 }
@@ -2339,6 +2344,11 @@ fn build_chapter_image(image: &ChapterImage) -> SnbtValue {
     if image.id.is_some() || raw_has_field(&image.raw, "id") {
         updates.push(("id", opt_hex_snbt(&image.id)));
     }
+    updates.push(("image", opt_string_snbt(&image.image)));
+    updates.push(("x", opt_double_snbt(image.x)));
+    updates.push(("y", opt_double_snbt(image.y)));
+    updates.push(("width", opt_double_snbt(image.width)));
+    updates.push(("height", opt_double_snbt(image.height)));
     SnbtValue::Compound(merge_compound(&image.raw, &updates))
 }
 

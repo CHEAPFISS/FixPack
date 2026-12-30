@@ -1,6 +1,7 @@
 import type {
   Chapter,
   ChapterGroup,
+  ChapterImage,
   GroupRef,
   ItemStackValue,
   ItemTaskFields,
@@ -11,6 +12,8 @@ import type {
   Quest,
   QuestBook,
   QuestBookProfile,
+  QuestLink,
+  QuestRef,
   QuestReward,
   QuestRewardKind,
   QuestTask,
@@ -580,11 +583,47 @@ export function createReward(
   };
 }
 
-function makeQuestRef(id: string): { target: string | null; raw: string } {
+export function questRefFromId(id: string): QuestRef {
   const trimmed = id.trim();
   return {
     target: isValidHexId(trimmed) ? trimmed : null,
     raw: trimmed,
+  };
+}
+
+/** Creates a chapter quest link pointing at `targetQuestId`; the ghost node
+ * gets default coordinates (kept in raw like FTB stores x/y on links). */
+export function createQuestLink(
+  id: string,
+  targetQuestId: string,
+  x: number,
+  y: number,
+): QuestLink {
+  return {
+    id,
+    linkedQuest: questRefFromId(targetQuestId),
+    raw: {
+      entries: [
+        { field: { key: "x", value: { double: x } } },
+        { field: { key: "y", value: { double: y } } },
+      ],
+    },
+  };
+}
+
+/** Creates a chapter image with neutral defaults; unknown image fields stay in raw.
+ * `rotation: 0.0d` is written into raw explicitly (FTB always writes rotation on images). */
+export function createChapterImage(id: string): ChapterImage {
+  return {
+    id,
+    image: "",
+    x: 0,
+    y: 0,
+    width: 1,
+    height: 1,
+    raw: {
+      entries: [{ field: { key: "rotation", value: { double: 0 } } }],
+    },
   };
 }
 
@@ -600,7 +639,7 @@ export function addDependency(quest: Quest, dependencyId: string): Quest {
   }
   return {
     ...quest,
-    dependencies: [...quest.dependencies, makeQuestRef(dependencyId)],
+    dependencies: [...quest.dependencies, questRefFromId(dependencyId)],
   };
 }
 

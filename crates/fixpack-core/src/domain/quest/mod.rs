@@ -978,7 +978,14 @@ pub struct QuestLink {
 pub struct ChapterImage {
     /// Глобальный id изображения (1.21.x); `None` для 1.20.x, где id у изображений нет.
     pub id: Option<HexId>,
-    /// Исходный узел изображения (координаты, `image`, действие клика и прочее).
+    /// Строка ресурса изображения (`image`).
+    pub image: Option<String>,
+    /// Координаты и размер в единицах сетки главы.
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    /// Исходный узел изображения (поворот, действия клика, неизвестные поля и комментарии).
     pub raw: RawCompound,
 }
 
@@ -1326,6 +1333,11 @@ mod tests {
             default_hide_dependency_lines: Some(false),
             images: vec![ChapterImage {
                 id: Some(hex(0x6001)),
+                image: Some("bg.png".to_string()),
+                x: None,
+                y: None,
+                width: None,
+                height: None,
                 raw: RawCompound::new().with_field("image", RawTag::string("bg.png")),
             }],
             default_min_width: Some(180),
