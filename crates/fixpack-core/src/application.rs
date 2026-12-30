@@ -4,15 +4,17 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use thiserror::Error;
 
 use crate::adapters::client_config;
+use crate::adapters::curseforge::{CurseForgeApiClient, CurseForgeError, CurseForgeMetadata};
 use crate::adapters::download::{
     self, DownloadError, DownloadProgress, Fetch, ReqwestFetch, TaskOutcome,
 };
 use crate::adapters::index::{self, IndexLoadError};
+use crate::adapters::keyring_store::{self, KeyringError, KeyringStore, OsKeyringStore};
 use crate::adapters::pack::{self, PackLoadError};
 use crate::adapters::pack_archive::{self, PackArchiveError};
 use crate::adapters::quest_book as quest_book_adapter;
@@ -28,6 +30,7 @@ use crate::domain::overlap_review::{
     rule_candidate_id, OverlapReview, ReviewEntry, ReviewVerdict, SuggestedPair,
 };
 use crate::domain::pack::{
+    CurseForgeDownloadFile, CurseForgeDownloadReport, CurseForgeFileStatus, CurseForgeManifest,
     FileDownloadOutcome, ModrinthDownloadReport, ModrinthEnvSupport, ModrinthManifest, PackInfo,
 };
 use crate::domain::performance::{analyze_performance, ClientConfigSnapshot, PerformanceReport};
@@ -345,6 +348,301 @@ pub fn download_modrinth_mods_with_fetch<F: Fetch + ?Sized>(
         cancelled,
         total,
     })
+}
+
+/// Downloads all files of a CurseForge pack zip into `cache_dir/downloads/`.
+/// Resolves each manifest entry via the CurseForge API (using the session key
+/// first, otherwise the OS keyring), then downloads through the shared engine.
+/// `required = false` files are still downloaded and marked optional in the
+/// report.
+pub fn download_curseforge_mods(
+    archive_path: &Path,
+    cache_dir: &Path,
+    key: Option<&str>,
+    progress: &mut dyn FnMut(DownloadProgress),
+    cancel: &AtomicBool,
+) -> Result<CurseForgeDownloadReport, ImportError> {
+    let keyring = OsKeyringStore;
+    let api_key = resolve_curseforge_key(key, &keyring)?;
+    let client = CurseForgeApiClient::new(&api_key)
+        .map_err(|error| ImportError::Download(error.to_string()))?;
+    let fetch = ReqwestFetch::with_api_key(&api_key)
+        .map_err(|error| ImportError::Download(error.to_string()))?;
+    download_curseforge_mods_with(
+        archive_path,
+        cache_dir,
+        Some(&api_key),
+        &keyring,
+        &client,
+        &fetch,
+        progress,
+        cancel,
+    )
+}
+
+/// Same as [`download_curseforge_mods`] with injectable keyring, metadata
+/// client and byte transport (used by tests).
+#[allow(clippy::too_many_arguments)]
+pub fn download_curseforge_mods_with<
+    K: KeyringStore + ?Sized,
+    C: CurseForgeMetadata + ?Sized,
+    F: Fetch + ?Sized,
+>(
+    archive_path: &Path,
+    cache_dir: &Path,
+    session_key: Option<&str>,
+    keyring: &K,
+    client: &C,
+    fetch: &F,
+    progress: &mut dyn FnMut(DownloadProgress),
+    cancel: &AtomicBool,
+) -> Result<CurseForgeDownloadReport, ImportError> {
+    // Availability check only: the injectable client/fetch were already built by the caller.
+    let _api_key = resolve_curseforge_key(session_key, keyring)?;
+    let file = File::open(archive_path)
+        .map_err(|error| ImportError::Io(format!("{}: {error}", archive_path.display())))?;
+    let manifest = pack_archive::read_curseforge_manifest(file).map_err(map_pack_archive_error)?;
+    let CurseForgeManifest {
+        name: pack_name,
+        version: pack_version,
+        files: manifest_files,
+        ..
+    } = manifest;
+    let total = manifest_files.len();
+    let optional_count = manifest_files.iter().filter(|file| !file.required).count();
+    let mut slots: Vec<Option<CurseForgeDownloadFile>> = vec![None; total];
+    let mut tasks = Vec::new();
+    let mut task_meta = Vec::new();
+
+    for (index, manifest_file) in manifest_files.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            for (rest_index, rest) in manifest_files.iter().enumerate().skip(index) {
+                slots[rest_index] = Some(curse_forge_file(
+                    rest.project_id,
+                    rest.file_id,
+                    format!("{}-{}", rest.project_id, rest.file_id),
+                    !rest.required,
+                    CurseForgeFileStatus::Cancelled,
+                    None,
+                    None,
+                ));
+            }
+            break;
+        }
+        let optional = !manifest_file.required;
+        let fallback_path = format!("{}-{}", manifest_file.project_id, manifest_file.file_id);
+        match client.resolve_file(manifest_file.project_id, manifest_file.file_id) {
+            Ok(meta) => {
+                let path = if meta.file_name.trim().is_empty() {
+                    fallback_path
+                } else {
+                    meta.file_name.clone()
+                };
+                let sha1 = meta
+                    .sha1
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty());
+                match sha1 {
+                    Some(expected_sha1) => {
+                        tasks.push(download::DownloadTask {
+                            rel_path: path.clone(),
+                            urls: vec![meta.download_url],
+                            expected_sha1,
+                            expected_size: meta.file_length,
+                        });
+                        task_meta.push((
+                            manifest_file.project_id,
+                            manifest_file.file_id,
+                            path,
+                            optional,
+                        ));
+                    }
+                    None => {
+                        let reason = DownloadError::MissingHash { path: path.clone() }.to_string();
+                        slots[index] = Some(curse_forge_file(
+                            manifest_file.project_id,
+                            manifest_file.file_id,
+                            path,
+                            optional,
+                            CurseForgeFileStatus::Failed,
+                            None,
+                            Some(reason),
+                        ));
+                    }
+                }
+            }
+            Err(CurseForgeError::DistributionDisabled) => {
+                slots[index] = Some(curse_forge_file(
+                    manifest_file.project_id,
+                    manifest_file.file_id,
+                    fallback_path,
+                    optional,
+                    CurseForgeFileStatus::Failed,
+                    None,
+                    Some(CurseForgeError::DistributionDisabled.to_string()),
+                ));
+            }
+            Err(CurseForgeError::NotFound {
+                project_id,
+                file_id,
+            }) => {
+                slots[index] = Some(curse_forge_file(
+                    project_id,
+                    file_id,
+                    fallback_path,
+                    optional,
+                    CurseForgeFileStatus::Failed,
+                    None,
+                    Some(
+                        CurseForgeError::NotFound {
+                            project_id,
+                            file_id,
+                        }
+                        .to_string(),
+                    ),
+                ));
+            }
+            Err(error) => return Err(ImportError::Download(error.to_string())),
+        }
+    }
+
+    let outcomes = download::download_files(&tasks, cache_dir, fetch, progress, cancel)
+        .map_err(|error| ImportError::Download(error.to_string()))?;
+    let mut task_meta_iter = task_meta.into_iter();
+    let mut outcomes_iter = outcomes.into_iter();
+    for slot in &mut slots {
+        if slot.is_none() {
+            let (project_id, file_id, path, optional) = task_meta_iter.next().ok_or_else(|| {
+                ImportError::Download(
+                    "внутренняя ошибка: несовпадение числа результатов скачивания".to_string(),
+                )
+            })?;
+            let outcome = outcomes_iter.next().ok_or_else(|| {
+                ImportError::Download(
+                    "внутренняя ошибка: несовпадение числа результатов скачивания".to_string(),
+                )
+            })?;
+            *slot = Some(curse_forge_outcome(
+                project_id, file_id, path, optional, outcome,
+            ));
+        }
+    }
+    let files: Vec<CurseForgeDownloadFile> = slots.into_iter().flatten().collect();
+    let downloaded = files
+        .iter()
+        .filter(|file| file.status == CurseForgeFileStatus::Downloaded)
+        .count();
+    let cached = files
+        .iter()
+        .filter(|file| file.status == CurseForgeFileStatus::Cached)
+        .count();
+    let failed = files
+        .iter()
+        .filter(|file| file.status == CurseForgeFileStatus::Failed)
+        .count();
+    let cancelled = files
+        .iter()
+        .filter(|file| file.status == CurseForgeFileStatus::Cancelled)
+        .count();
+    Ok(CurseForgeDownloadReport {
+        pack_name,
+        pack_version,
+        files,
+        downloaded,
+        cached,
+        failed,
+        cancelled,
+        optional: optional_count,
+        total,
+    })
+}
+
+fn resolve_curseforge_key<K: KeyringStore + ?Sized>(
+    session_key: Option<&str>,
+    keyring: &K,
+) -> Result<String, ImportError> {
+    if let Some(key) = session_key.map(str::trim).filter(|key| !key.is_empty()) {
+        return Ok(key.to_string());
+    }
+    match keyring_store::load_api_key(keyring) {
+        Ok(Some(key)) => Ok(key),
+        Ok(None) => Err(ImportError::Download(
+            "Ключ CurseForge API не задан. Получите ключ CurseForge for Studios и сохраните его в системном хранилище ключей (сервис «fixpack», запись «curseforge-api-key») или передайте ключ на сессию.".to_string(),
+        )),
+        Err(KeyringError::NoKeyringService(message)) => Err(ImportError::Download(format!(
+            "Не удалось прочитать ключ CurseForge API: системное хранилище ключей недоступно ({message}). Установите Secret Service (gnome-keyring) или передайте ключ на сессию."
+        ))),
+        Err(error) => Err(ImportError::Download(format!(
+            "Не удалось прочитать ключ CurseForge API: {error}. Укажите ключ на сессию или сохраните его в системном хранилище."
+        ))),
+    }
+}
+
+fn curse_forge_file(
+    project_id: u64,
+    file_id: u64,
+    path: String,
+    optional: bool,
+    status: CurseForgeFileStatus,
+    bytes: Option<u64>,
+    reason: Option<String>,
+) -> CurseForgeDownloadFile {
+    CurseForgeDownloadFile {
+        project_id,
+        file_id,
+        path,
+        optional,
+        status,
+        bytes,
+        reason,
+    }
+}
+
+fn curse_forge_outcome(
+    project_id: u64,
+    file_id: u64,
+    path: String,
+    optional: bool,
+    outcome: TaskOutcome,
+) -> CurseForgeDownloadFile {
+    match outcome {
+        TaskOutcome::Downloaded { bytes, .. } => curse_forge_file(
+            project_id,
+            file_id,
+            path,
+            optional,
+            CurseForgeFileStatus::Downloaded,
+            Some(bytes),
+            None,
+        ),
+        TaskOutcome::Cached { bytes, .. } => curse_forge_file(
+            project_id,
+            file_id,
+            path,
+            optional,
+            CurseForgeFileStatus::Cached,
+            Some(bytes),
+            None,
+        ),
+        TaskOutcome::Failed { error, .. } => curse_forge_file(
+            project_id,
+            file_id,
+            path,
+            optional,
+            CurseForgeFileStatus::Failed,
+            None,
+            Some(error.to_string()),
+        ),
+        TaskOutcome::Cancelled { .. } => curse_forge_file(
+            project_id,
+            file_id,
+            path,
+            optional,
+            CurseForgeFileStatus::Cancelled,
+            None,
+            None,
+        ),
+    }
 }
 
 fn map_pack_archive_error(error: PackArchiveError) -> ImportError {

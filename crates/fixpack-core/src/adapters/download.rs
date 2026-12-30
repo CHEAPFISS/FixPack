@@ -46,6 +46,8 @@ pub enum DownloadError {
     MissingHash { path: String },
     #[error("Файл слишком большой: превышен лимит {limit} байт (получено не менее {actual})")]
     TooLarge { limit: u64, actual: u64 },
+    #[error("Некорректный ключ API: {0}")]
+    InvalidApiKey(String),
 }
 
 /// Transport abstraction: streams response bytes into `sink` in chunks.
@@ -59,33 +61,57 @@ pub trait Fetch {
     ) -> Result<u64, DownloadError>;
 }
 
+/// Builds the shared blocking HTTP client: HTTP/1.1 only (downloads and API
+/// calls are sequential), 30s connect timeout, 60s per-request/read timeout,
+/// redirects limited to 10, rustls with the ring crypto provider.
+pub(crate) fn build_http_client() -> Result<reqwest::blocking::Client, reqwest::Error> {
+    RUSTLS_PROVIDER.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+    reqwest::blocking::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        // Blocking client `.timeout` bounds each request/read operation
+        // (including each body read), not the total download duration.
+        .timeout(READ_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .build()
+}
+
 /// Real HTTP transport: blocking reqwest client over HTTP/1.1 (downloads are
 /// sequential, so HTTP/2 multiplexing gives no benefit and is not compiled in),
 /// 30s connect timeout, 60s read timeout (bounds a dead connection without
 /// limiting total download time), redirects limited to 10. TLS uses rustls with
 /// the ring crypto provider (`rustls-no-provider` + one-time ring install).
 /// Content length is not trusted for verification; the engine checks the
-/// manifest SHA-1/size instead.
+/// manifest SHA-1/size instead. An optional `x-api-key` header is sent for
+/// CurseForge CDN URLs (edge.forgecdn.net requires it too).
 pub struct ReqwestFetch {
     client: reqwest::blocking::Client,
+    api_key: Option<String>,
 }
 
 impl ReqwestFetch {
     pub fn new() -> Result<Self, DownloadError> {
-        RUSTLS_PROVIDER.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            // Blocking client `.timeout` bounds each request/read operation
-            // (including each body read), not the total download duration.
-            .timeout(READ_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
-            .build()
-            .map_err(|error| {
-                DownloadError::Io(format!("не удалось создать HTTP-клиент: {error}"))
-            })?;
-        Ok(Self { client })
+        Self::build(None)
+    }
+
+    /// CDN downloads for CurseForge must send the API key as `x-api-key`.
+    /// An instance created with `with_api_key` sends the header to every URL,
+    /// so it must only be used for CurseForge hosts (`api.curseforge.com`,
+    /// `edge.forgecdn.net`); host scoping is intentionally not implemented.
+    pub fn with_api_key(api_key: &str) -> Result<Self, DownloadError> {
+        let key = api_key.trim();
+        reqwest::header::HeaderValue::from_str(key).map_err(|error| {
+            DownloadError::InvalidApiKey(format!("некорректный заголовок x-api-key: {error}"))
+        })?;
+        Self::build(Some(key.to_string()))
+    }
+
+    fn build(api_key: Option<String>) -> Result<Self, DownloadError> {
+        let client = build_http_client().map_err(|error| {
+            DownloadError::Io(format!("не удалось создать HTTP-клиент: {error}"))
+        })?;
+        Ok(Self { client, api_key })
     }
 }
 
@@ -102,9 +128,11 @@ impl Fetch for ReqwestFetch {
                 "{url}: поддерживаются только http/https"
             )));
         }
-        let mut response = self
-            .client
-            .get(parsed)
+        let mut request = self.client.get(parsed);
+        if let Some(api_key) = &self.api_key {
+            request = request.header("x-api-key", api_key);
+        }
+        let mut response = request
             .send()
             .map_err(|error| DownloadError::Io(format!("{url}: {error}")))?;
         let status = response.status();
@@ -577,6 +605,15 @@ mod tests {
         assert!(matches!(
             fetch.fetch_to("ftp://example.com/file.jar", &mut sink),
             Err(DownloadError::InvalidUrl(_))
+        ));
+    }
+
+    #[test]
+    fn reqwest_fetch_with_api_key_validates_header_and_builds() {
+        assert!(ReqwestFetch::with_api_key("valid-key").is_ok());
+        assert!(matches!(
+            ReqwestFetch::with_api_key("bad\nkey"),
+            Err(DownloadError::InvalidApiKey(_))
         ));
     }
 

@@ -17,7 +17,10 @@ MCP-сервер для вердиктов ИИ, ручные решения п�
 - **Ядро:** Rust (`crates/fixpack-core`), без зависимости от Tauri и UI. Для загрузки
   сборок используется `reqwest` (blocking, `rustls-no-provider`) + `rustls`/ring как
   криптопровайдер (ring-only, без aws-lc/QUIC; HTTP/2 выключен — скачивания
-  последовательные).
+  последовательные). Ключ CurseForge API хранится в OS keyring через `keyring` 3.6
+  (`sync-secret-service` на Linux — Secret Service/dbus-secret-service, для сборки нужны
+  заголовки libdbus-1-dev; `windows-native`/`apple-native` подключены target-gated для
+  кросс-платформенных бандлов).
 - **MCP-сервер:** Rust (`crates/fixpack-mcp`), stdio (JSON-RPC 2.0) + запасной HTTP-режим;
   зависит только от `fixpack-core` и `serde_json`.
 - **Оболочка:** Tauri 2 (`src-tauri`), IPC-команды, диалоги, запуск sidecar `fixpack-mcp`.
@@ -166,6 +169,15 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
   `AtomicBool` (проверяется перед каждым файлом и чанком, оставшиеся файлы помечаются
   cancelled, частичный temp удаляется); ошибки отдельных файлов не прерывают остальные;
   `env.client == unsupported` → skipped, файлы без `sha1` → failed; `ImportError::Download`.
+- CurseForge API и ключ (M4.2b, `adapters/curseforge.rs`, `adapters/keyring_store.rs`,
+  сценарий `download_curseforge_mods`): `GET /v1/mods/{projectID}/files/{fileID}` с
+  `x-api-key` (тот же заголовок и для CDN `edge.forgecdn.net`); ретраи 429/5xx/Network —
+  3 попытки с backoff 200 мс×попытка; 401 → `InvalidKey`, 403 → `Forbidden`,
+  404 → `NotFound`; `allowModDistribution=false` или пустой `downloadUrl` → понятное
+  сообщение «мод запрещено распространять — установите через приложение CurseForge»;
+  ключ в OS keyring (`fixpack` / `curseforge-api-key`), session-ключ перекрывает keyring,
+  ключ никогда не пишется в файлы; `CurseForgeDownloadReport` с флагом `optional`
+  (`required=false` скачиваются), per-file изоляция `DistributionDisabled`/`NotFound`.
 - Парсеры `fabric.mod.json` (`depends`, `recommends`, `suggests`, `breaks`, `conflicts`,
   `provides`; ленивый разбор control chars внутри JSON-строк — совместимость с Gson/Fabric
   Loader) и `mods.toml` (`[[mods]]`, `[[dependencies.<id>]]`, подстановка
@@ -315,6 +327,9 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
 - Загрузки Modrinth (M4.2a): `sha512` из манифеста парсится, но не проверяется (только
   `sha1` и размер); файлы в кэше при хите не перехешируются (проверяется только размер);
   отчёт скачивания пока не выводится в UI (M4.3).
+- Загрузки CurseForge (M4.2b): MD5-хэши (algo 2) не проверяются; `Retry-After` из 429 не
+  используется (фиксированный backoff); отчёты скачивания Modrinth/CurseForge пока не
+  выводятся в UI (M4.3).
 - Export-мод собирается через Gradle wrapper (`./gradlew build` из `tools/fixpack-export/`)
   и CI-джобу `export-mod` (JDK 17/21, артефакты jar); первая сборка требует сети.
   Проверка в игре на 1.20.1/1.21.1 выполняется вручную; формат и ограничения —
@@ -391,15 +406,15 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
 
 Подробный план — `docs/PLAN.md`. Текущий порядок работ: п.4 (оптимизация FPS) — в работе
 (остатки: Spark-логи §6.2, sodium/iris-конфиги, environment); затем хвосты квестов
-(п.3, см. ограничения), M4 (п.2) — в работе (M4.1/M4.2a готовы), затем конфликты v2/ИИ (п.5).
+(п.3, см. ограничения), M4 (п.2) — в работе (M4.1/M4.2a/M4.2b готовы), затем конфликты v2/ИИ (п.5).
 
 1. **Индекс предметов + повторы функционала** — DoD закрыт (export-мод 0.2.0 с
    `creativeTab`, кэш по sha1, фильтры предметов и повторов, Jaccard, сигнатуры jar с
    lang-ключами, многосигнальный скоринг с `low`, MCP-сервер вердиктов ИИ, ручные
    решения). Этап 1D (токен-эффективность MCP) закрыт; следующий шаг — остатки этапа 2 (см. ограничения).
-2. **M4:** импорт `.mrpack` (Modrinth) и CurseForge zip — разбор манифестов (M4.1) и
-   движок скачивания Modrinth (M4.2a) готовы; остаются CurseForge API/keyring (M4.2b),
-   сборка инстанса/UI (M4.3).
+2. **M4:** импорт `.mrpack` (Modrinth) и CurseForge zip — разбор манифестов (M4.1),
+   движок скачивания Modrinth (M4.2a) и CurseForge API/keyring (M4.2b) готовы; остаётся
+   M4.3 (сборка инстанса, UI, доки README/PLAN).
 3. **Квесты FTB Quests (1.20.x/1.21.x)** — основная часть реализована: домен, SNBT-адаптер,
    импорт/валидация, редактор базовых и специализированных типов задач/наград, главы и
    группы, переносы квестов между главами, ссылки и изображения глав, редактор переводов,

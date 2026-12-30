@@ -122,6 +122,48 @@ pub struct ModrinthDownloadReport {
     pub total: usize,
 }
 
+/// Download status of one CurseForge manifest file entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CurseForgeFileStatus {
+    Downloaded,
+    Cached,
+    Failed,
+    Cancelled,
+}
+
+/// Per-file outcome of the CurseForge download stage (M4.2b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurseForgeDownloadFile {
+    pub project_id: u64,
+    pub file_id: u64,
+    pub path: String,
+    /// `true` for manifest `required = false` entries (still downloaded).
+    pub optional: bool,
+    pub status: CurseForgeFileStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Result of resolving and downloading CurseForge pack files into the cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurseForgeDownloadReport {
+    pub pack_name: String,
+    pub pack_version: String,
+    pub files: Vec<CurseForgeDownloadFile>,
+    pub downloaded: usize,
+    pub cached: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    /// Number of optional (`required = false`) manifest entries.
+    pub optional: usize,
+    pub total: usize,
+}
+
 /// Detected pack info shown in the header; `loader_version` and
 /// `minecraft_version` come from `mmc-pack.json` when available.
 #[derive(Debug, Clone, Serialize)]
