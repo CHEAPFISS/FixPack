@@ -252,6 +252,16 @@ fn parse_file_response(
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| format!("{project_id}-{file_id}"));
+    if file_name.contains('/') || file_name.contains('\\') {
+        return Err(CurseForgeError::Api(format!(
+            "некорректное имя файла CurseForge «{file_name}»: разделители пути запрещены"
+        )));
+    }
+    if let Err(error) = super::pack_archive::validate_relative_path(&file_name, false) {
+        return Err(CurseForgeError::Api(format!(
+            "некорректное имя файла CurseForge «{file_name}»: {error}"
+        )));
+    }
     let display_name = raw
         .display_name
         .map(|name| name.trim().to_string())
@@ -536,6 +546,35 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "https://api.curseforge.com/v1/mods/1/files/2");
         assert_eq!(calls[0].1, "secret-key");
+    }
+
+    #[test]
+    fn unsafe_file_name_is_rejected_as_api_error() {
+        for name in [
+            "../evil.jar",
+            "sub/evil.jar",
+            "sub\\evil.jar",
+            "/abs.jar",
+            "C:evil.jar",
+            ".",
+        ] {
+            let body = serde_json::json!({
+                "data": {
+                    "fileName": name,
+                    "downloadUrl": "https://edge.forgecdn.net/x.jar",
+                    "hashes": []
+                }
+            })
+            .to_string();
+            let transport = FakeTransport::new(vec![ok(&body)]);
+            let client = CurseForgeApiClient::with_transport("k", Box::new(transport));
+            let error = client.resolve_file(1, 2).unwrap_err();
+            assert!(
+                matches!(error, CurseForgeError::Api(_)),
+                "name {name}: {error}"
+            );
+            assert!(error.to_string().contains("имя файла"), "got {error}");
+        }
     }
 
     #[test]

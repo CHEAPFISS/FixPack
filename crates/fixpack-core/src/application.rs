@@ -2,7 +2,7 @@
 //! `fixpack-index.json`, apply stored AI/user decisions and save new ones.
 //! Orchestration only; rules live in `domain`.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,7 +16,7 @@ use crate::adapters::download::{
 use crate::adapters::index::{self, IndexLoadError};
 use crate::adapters::keyring_store::{self, KeyringError, KeyringStore, OsKeyringStore};
 use crate::adapters::pack::{self, PackLoadError};
-use crate::adapters::pack_archive::{self, PackArchiveError};
+use crate::adapters::pack_archive::{self, PackArchiveError, PackArchiveKind};
 use crate::adapters::quest_book as quest_book_adapter;
 use crate::adapters::review::{self, ReviewError};
 use crate::adapters::spark as spark_adapter;
@@ -31,7 +31,8 @@ use crate::domain::overlap_review::{
 };
 use crate::domain::pack::{
     CurseForgeDownloadFile, CurseForgeDownloadReport, CurseForgeFileStatus, CurseForgeManifest,
-    FileDownloadOutcome, ModrinthDownloadReport, ModrinthEnvSupport, ModrinthManifest, PackInfo,
+    FileDownloadOutcome, InstalledFileOutcome, InstalledPackReport, ModrinthDownloadReport,
+    ModrinthEnvSupport, ModrinthManifest, PackInfo,
 };
 use crate::domain::performance::{analyze_performance, ClientConfigSnapshot, PerformanceReport};
 use crate::domain::quest::validate::{validate_book, QuestIssue, QuestIssueKind, QuestSeverity};
@@ -69,6 +70,8 @@ pub enum ImportError {
     Spark(String),
     #[error("Ошибка скачивания: {0}")]
     Download(String),
+    #[error("Ошибка установки сборки: {0}")]
+    Install(String),
 }
 
 /// Optional inputs for the analyze scenario.
@@ -256,66 +259,8 @@ pub fn download_modrinth_mods_with_fetch<F: Fetch + ?Sized>(
     let file = File::open(archive_path)
         .map_err(|error| ImportError::Io(format!("{}: {error}", archive_path.display())))?;
     let manifest = pack_archive::read_modrinth_manifest(file).map_err(map_pack_archive_error)?;
-    let ModrinthManifest {
-        name: pack_name,
-        version_id: pack_version,
-        files: manifest_files,
-        ..
-    } = manifest;
-
-    let mut slots: Vec<Option<FileDownloadOutcome>> = Vec::with_capacity(manifest_files.len());
-    let mut tasks = Vec::new();
-    for file in manifest_files {
-        if matches!(
-            file.env.as_ref().and_then(|env| env.client),
-            Some(ModrinthEnvSupport::Unsupported)
-        ) {
-            slots.push(Some(FileDownloadOutcome::SkippedUnsupported {
-                path: file.path,
-            }));
-            continue;
-        }
-        let sha1 = file
-            .hashes
-            .sha1
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        match sha1 {
-            Some(expected_sha1) => {
-                tasks.push(download::DownloadTask {
-                    rel_path: file.path.clone(),
-                    urls: file.downloads,
-                    expected_sha1,
-                    expected_size: file.file_size,
-                });
-                slots.push(None);
-            }
-            None => {
-                let error = DownloadError::MissingHash {
-                    path: file.path.clone(),
-                };
-                slots.push(Some(FileDownloadOutcome::Failed {
-                    path: file.path,
-                    reason: error.to_string(),
-                }));
-            }
-        }
-    }
-
-    let outcomes = download::download_files(&tasks, cache_dir, fetch, progress, cancel)
-        .map_err(|error| ImportError::Download(error.to_string()))?;
-    let mut outcomes_iter = outcomes.into_iter();
-    for slot in &mut slots {
-        if slot.is_none() {
-            let outcome = outcomes_iter.next().ok_or_else(|| {
-                ImportError::Download(
-                    "внутренняя ошибка: несовпадение числа результатов скачивания".to_string(),
-                )
-            })?;
-            *slot = Some(outcome_to_file_outcome(outcome));
-        }
-    }
-    let files: Vec<FileDownloadOutcome> = slots.into_iter().flatten().collect();
+    let staged = stage_modrinth_files(&manifest, cache_dir, fetch, progress, cancel)?;
+    let files: Vec<FileDownloadOutcome> = staged.into_iter().map(|(outcome, _)| outcome).collect();
     let downloaded = files
         .iter()
         .filter(|outcome| matches!(outcome, FileDownloadOutcome::Downloaded { .. }))
@@ -338,8 +283,8 @@ pub fn download_modrinth_mods_with_fetch<F: Fetch + ?Sized>(
         .count();
     let total = files.len();
     Ok(ModrinthDownloadReport {
-        pack_name,
-        pack_version,
+        pack_name: manifest.name,
+        pack_version: manifest.version_id,
         files,
         downloaded,
         cached,
@@ -348,6 +293,102 @@ pub fn download_modrinth_mods_with_fetch<F: Fetch + ?Sized>(
         cancelled,
         total,
     })
+}
+
+fn stage_modrinth_files<F: Fetch + ?Sized>(
+    manifest: &ModrinthManifest,
+    cache_dir: &Path,
+    fetch: &F,
+    progress: &mut dyn FnMut(DownloadProgress),
+    cancel: &AtomicBool,
+) -> Result<Vec<(FileDownloadOutcome, Option<PathBuf>)>, ImportError> {
+    let mut slots: Vec<Option<(FileDownloadOutcome, Option<PathBuf>)>> =
+        Vec::with_capacity(manifest.files.len());
+    let mut tasks = Vec::new();
+    for file in &manifest.files {
+        if matches!(
+            file.env.as_ref().and_then(|env| env.client),
+            Some(ModrinthEnvSupport::Unsupported)
+        ) {
+            slots.push(Some((
+                FileDownloadOutcome::SkippedUnsupported {
+                    path: file.path.clone(),
+                },
+                None,
+            )));
+            continue;
+        }
+        let sha1 = file
+            .hashes
+            .sha1
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        match sha1 {
+            Some(expected_sha1) => {
+                tasks.push(download::DownloadTask {
+                    rel_path: file.path.clone(),
+                    urls: file.downloads.clone(),
+                    expected_sha1: expected_sha1.to_string(),
+                    expected_size: file.file_size,
+                });
+                slots.push(None);
+            }
+            None => {
+                let error = DownloadError::MissingHash {
+                    path: file.path.clone(),
+                };
+                slots.push(Some((
+                    FileDownloadOutcome::Failed {
+                        path: file.path.clone(),
+                        reason: error.to_string(),
+                    },
+                    None,
+                )));
+            }
+        }
+    }
+
+    let outcomes = download::download_files(&tasks, cache_dir, fetch, progress, cancel)
+        .map_err(|error| ImportError::Download(error.to_string()))?;
+    let mut outcomes_iter = outcomes.into_iter();
+    for slot in &mut slots {
+        if slot.is_none() {
+            let outcome = outcomes_iter.next().ok_or_else(|| {
+                ImportError::Download(
+                    "внутренняя ошибка: несовпадение числа результатов скачивания".to_string(),
+                )
+            })?;
+            *slot = Some(staged_modrinth_outcome(outcome));
+        }
+    }
+    Ok(slots.into_iter().flatten().collect())
+}
+
+fn staged_modrinth_outcome(outcome: TaskOutcome) -> (FileDownloadOutcome, Option<PathBuf>) {
+    match outcome {
+        TaskOutcome::Downloaded {
+            path,
+            bytes,
+            cache_path,
+        } => (
+            FileDownloadOutcome::Downloaded { path, bytes },
+            Some(cache_path),
+        ),
+        TaskOutcome::Cached {
+            path,
+            bytes: _,
+            cache_path,
+        } => (FileDownloadOutcome::Cached { path }, Some(cache_path)),
+        TaskOutcome::Failed { path, error } => (
+            FileDownloadOutcome::Failed {
+                path,
+                reason: error.to_string(),
+            },
+            None,
+        ),
+        TaskOutcome::Cancelled { path } => (FileDownloadOutcome::Cancelled { path }, None),
+    }
 }
 
 /// Downloads all files of a CurseForge pack zip into `cache_dir/downloads/`.
@@ -397,33 +438,88 @@ pub fn download_curseforge_mods_with<
     progress: &mut dyn FnMut(DownloadProgress),
     cancel: &AtomicBool,
 ) -> Result<CurseForgeDownloadReport, ImportError> {
-    // Availability check only: the injectable client/fetch were already built by the caller.
-    let _api_key = resolve_curseforge_key(session_key, keyring)?;
     let file = File::open(archive_path)
         .map_err(|error| ImportError::Io(format!("{}: {error}", archive_path.display())))?;
     let manifest = pack_archive::read_curseforge_manifest(file).map_err(map_pack_archive_error)?;
-    let CurseForgeManifest {
-        name: pack_name,
-        version: pack_version,
-        files: manifest_files,
-        ..
-    } = manifest;
+    let staged = stage_curseforge_files(
+        &manifest,
+        cache_dir,
+        session_key,
+        keyring,
+        client,
+        fetch,
+        progress,
+        cancel,
+    )?;
+    let files: Vec<CurseForgeDownloadFile> = staged.into_iter().map(|(file, _)| file).collect();
+    let downloaded = files
+        .iter()
+        .filter(|file| file.status == CurseForgeFileStatus::Downloaded)
+        .count();
+    let cached = files
+        .iter()
+        .filter(|file| file.status == CurseForgeFileStatus::Cached)
+        .count();
+    let failed = files
+        .iter()
+        .filter(|file| file.status == CurseForgeFileStatus::Failed)
+        .count();
+    let cancelled = files
+        .iter()
+        .filter(|file| file.status == CurseForgeFileStatus::Cancelled)
+        .count();
+    let optional = manifest.files.iter().filter(|file| !file.required).count();
+    let total = files.len();
+    Ok(CurseForgeDownloadReport {
+        pack_name: manifest.name,
+        pack_version: manifest.version,
+        files,
+        downloaded,
+        cached,
+        failed,
+        cancelled,
+        optional,
+        total,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_curseforge_files<
+    K: KeyringStore + ?Sized,
+    C: CurseForgeMetadata + ?Sized,
+    F: Fetch + ?Sized,
+>(
+    manifest: &CurseForgeManifest,
+    cache_dir: &Path,
+    session_key: Option<&str>,
+    keyring: &K,
+    client: &C,
+    fetch: &F,
+    progress: &mut dyn FnMut(DownloadProgress),
+    cancel: &AtomicBool,
+) -> Result<Vec<(CurseForgeDownloadFile, Option<PathBuf>)>, ImportError> {
+    // Availability check only: the injectable client/fetch were already built by the caller.
+    let _api_key = resolve_curseforge_key(session_key, keyring)?;
+    let manifest_files = &manifest.files;
     let total = manifest_files.len();
-    let optional_count = manifest_files.iter().filter(|file| !file.required).count();
-    let mut slots: Vec<Option<CurseForgeDownloadFile>> = vec![None; total];
+    let mut slots: Vec<Option<(CurseForgeDownloadFile, Option<PathBuf>)>> =
+        (0..total).map(|_| None).collect();
     let mut tasks = Vec::new();
     let mut task_meta = Vec::new();
 
     for (index, manifest_file) in manifest_files.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             for (rest_index, rest) in manifest_files.iter().enumerate().skip(index) {
-                slots[rest_index] = Some(curse_forge_file(
-                    rest.project_id,
-                    rest.file_id,
-                    format!("{}-{}", rest.project_id, rest.file_id),
-                    !rest.required,
-                    CurseForgeFileStatus::Cancelled,
-                    None,
+                slots[rest_index] = Some((
+                    curse_forge_file(
+                        rest.project_id,
+                        rest.file_id,
+                        format!("{}-{}", rest.project_id, rest.file_id),
+                        !rest.required,
+                        CurseForgeFileStatus::Cancelled,
+                        None,
+                        None,
+                    ),
                     None,
                 ));
             }
@@ -459,47 +555,56 @@ pub fn download_curseforge_mods_with<
                     }
                     None => {
                         let reason = DownloadError::MissingHash { path: path.clone() }.to_string();
-                        slots[index] = Some(curse_forge_file(
-                            manifest_file.project_id,
-                            manifest_file.file_id,
-                            path,
-                            optional,
-                            CurseForgeFileStatus::Failed,
+                        slots[index] = Some((
+                            curse_forge_file(
+                                manifest_file.project_id,
+                                manifest_file.file_id,
+                                path,
+                                optional,
+                                CurseForgeFileStatus::Failed,
+                                None,
+                                Some(reason),
+                            ),
                             None,
-                            Some(reason),
                         ));
                     }
                 }
             }
             Err(CurseForgeError::DistributionDisabled) => {
-                slots[index] = Some(curse_forge_file(
-                    manifest_file.project_id,
-                    manifest_file.file_id,
-                    fallback_path,
-                    optional,
-                    CurseForgeFileStatus::Failed,
+                slots[index] = Some((
+                    curse_forge_file(
+                        manifest_file.project_id,
+                        manifest_file.file_id,
+                        fallback_path,
+                        optional,
+                        CurseForgeFileStatus::Failed,
+                        None,
+                        Some(CurseForgeError::DistributionDisabled.to_string()),
+                    ),
                     None,
-                    Some(CurseForgeError::DistributionDisabled.to_string()),
                 ));
             }
             Err(CurseForgeError::NotFound {
                 project_id,
                 file_id,
             }) => {
-                slots[index] = Some(curse_forge_file(
-                    project_id,
-                    file_id,
-                    fallback_path,
-                    optional,
-                    CurseForgeFileStatus::Failed,
-                    None,
-                    Some(
-                        CurseForgeError::NotFound {
-                            project_id,
-                            file_id,
-                        }
-                        .to_string(),
+                slots[index] = Some((
+                    curse_forge_file(
+                        project_id,
+                        file_id,
+                        fallback_path,
+                        optional,
+                        CurseForgeFileStatus::Failed,
+                        None,
+                        Some(
+                            CurseForgeError::NotFound {
+                                project_id,
+                                file_id,
+                            }
+                            .to_string(),
+                        ),
                     ),
+                    None,
                 ));
             }
             Err(error) => return Err(ImportError::Download(error.to_string())),
@@ -527,34 +632,7 @@ pub fn download_curseforge_mods_with<
             ));
         }
     }
-    let files: Vec<CurseForgeDownloadFile> = slots.into_iter().flatten().collect();
-    let downloaded = files
-        .iter()
-        .filter(|file| file.status == CurseForgeFileStatus::Downloaded)
-        .count();
-    let cached = files
-        .iter()
-        .filter(|file| file.status == CurseForgeFileStatus::Cached)
-        .count();
-    let failed = files
-        .iter()
-        .filter(|file| file.status == CurseForgeFileStatus::Failed)
-        .count();
-    let cancelled = files
-        .iter()
-        .filter(|file| file.status == CurseForgeFileStatus::Cancelled)
-        .count();
-    Ok(CurseForgeDownloadReport {
-        pack_name,
-        pack_version,
-        files,
-        downloaded,
-        cached,
-        failed,
-        cancelled,
-        optional: optional_count,
-        total,
-    })
+    Ok(slots.into_iter().flatten().collect())
 }
 
 fn resolve_curseforge_key<K: KeyringStore + ?Sized>(
@@ -604,65 +682,530 @@ fn curse_forge_outcome(
     path: String,
     optional: bool,
     outcome: TaskOutcome,
-) -> CurseForgeDownloadFile {
+) -> (CurseForgeDownloadFile, Option<PathBuf>) {
     match outcome {
-        TaskOutcome::Downloaded { bytes, .. } => curse_forge_file(
-            project_id,
-            file_id,
-            path,
-            optional,
-            CurseForgeFileStatus::Downloaded,
-            Some(bytes),
+        TaskOutcome::Downloaded {
+            bytes, cache_path, ..
+        } => (
+            curse_forge_file(
+                project_id,
+                file_id,
+                path,
+                optional,
+                CurseForgeFileStatus::Downloaded,
+                Some(bytes),
+                None,
+            ),
+            Some(cache_path),
+        ),
+        TaskOutcome::Cached {
+            bytes, cache_path, ..
+        } => (
+            curse_forge_file(
+                project_id,
+                file_id,
+                path,
+                optional,
+                CurseForgeFileStatus::Cached,
+                Some(bytes),
+                None,
+            ),
+            Some(cache_path),
+        ),
+        TaskOutcome::Failed { error, .. } => (
+            curse_forge_file(
+                project_id,
+                file_id,
+                path,
+                optional,
+                CurseForgeFileStatus::Failed,
+                None,
+                Some(error.to_string()),
+            ),
             None,
         ),
-        TaskOutcome::Cached { bytes, .. } => curse_forge_file(
-            project_id,
-            file_id,
-            path,
-            optional,
-            CurseForgeFileStatus::Cached,
-            Some(bytes),
-            None,
-        ),
-        TaskOutcome::Failed { error, .. } => curse_forge_file(
-            project_id,
-            file_id,
-            path,
-            optional,
-            CurseForgeFileStatus::Failed,
-            None,
-            Some(error.to_string()),
-        ),
-        TaskOutcome::Cancelled { .. } => curse_forge_file(
-            project_id,
-            file_id,
-            path,
-            optional,
-            CurseForgeFileStatus::Cancelled,
-            None,
+        TaskOutcome::Cancelled { .. } => (
+            curse_forge_file(
+                project_id,
+                file_id,
+                path,
+                optional,
+                CurseForgeFileStatus::Cancelled,
+                None,
+                None,
+            ),
             None,
         ),
     }
+}
+
+/// Installs a Modrinth `.mrpack` or CurseForge zip into a Prism-style
+/// instance directory (`<target>/mmc-pack.json` + `<target>/minecraft/...`)
+/// so `load_and_analyze(target)` can analyze the result.
+///
+/// Target semantics: `target_dir` must not exist or must be an existing empty
+/// directory; otherwise `ImportError::Install` is returned and nothing is
+/// touched. Downloads are staged in `cache_dir/downloads/` first and copied
+/// into the target (never hardlinked, so the target stays valid across
+/// devices). Overrides are extracted after downloads, so override files win
+/// on path conflicts; Modrinth applies `overrides/` then `client-overrides/`
+/// (client wins), CurseForge uses its `overrides` manifest field or
+/// `overrides` by default. A minimal `instance.cfg` and `mmc-pack.json` are
+/// synthesized at the target root.
+///
+/// Per-file isolation is deliberate: files that fail stay out of the instance
+/// while the rest are installed. If every file fails, installation still
+/// produces a valid empty instance (`minecraft/mods/`, `mmc-pack.json`,
+/// `instance.cfg`) and the report shows `failed == total`; the M4.3b UI layer
+/// is responsible for warning when nothing was installed.
+///
+/// Cancellation: if `cancel` is set during the download stage, no target
+/// files are written (the target remains absent/empty); downloaded cache
+/// entries stay in `cache_dir` as in the download scenario. If target writes
+/// fail partway through assembly, the created contents are removed and an
+/// existing empty target is restored to an empty directory. Overrides are
+/// capped at 1 GiB unpacked (see `pack_archive::extract_overrides`).
+pub fn install_pack(
+    archive_path: &Path,
+    target_dir: &Path,
+    cache_dir: &Path,
+    key: Option<&str>,
+    progress: &mut dyn FnMut(DownloadProgress),
+    cancel: &AtomicBool,
+) -> Result<InstalledPackReport, ImportError> {
+    let target_existed = validate_target_dir(target_dir)?;
+    match detect_install_archive_kind(archive_path)? {
+        PackArchiveKind::Modrinth => {
+            let fetch =
+                ReqwestFetch::new().map_err(|error| ImportError::Download(error.to_string()))?;
+            install_modrinth_pack(
+                archive_path,
+                target_dir,
+                target_existed,
+                cache_dir,
+                &fetch,
+                progress,
+                cancel,
+            )
+        }
+        PackArchiveKind::CurseForge => {
+            let keyring = OsKeyringStore;
+            let api_key = resolve_curseforge_key(key, &keyring)?;
+            let client = CurseForgeApiClient::new(&api_key)
+                .map_err(|error| ImportError::Download(error.to_string()))?;
+            let fetch = ReqwestFetch::with_api_key(&api_key)
+                .map_err(|error| ImportError::Download(error.to_string()))?;
+            // Pass the resolved key as the session key so staging does not
+            // query the keyring a second time.
+            install_curseforge_pack(
+                archive_path,
+                target_dir,
+                target_existed,
+                cache_dir,
+                Some(api_key.as_str()),
+                &keyring,
+                &client,
+                &fetch,
+                progress,
+                cancel,
+            )
+        }
+    }
+}
+
+/// Same as [`install_pack`] with injectable keyring, CurseForge metadata
+/// client and byte transport (used by tests). Modrinth installs ignore
+/// `session_key`, `keyring` and `client`.
+#[allow(clippy::too_many_arguments)]
+pub fn install_pack_with<
+    K: KeyringStore + ?Sized,
+    C: CurseForgeMetadata + ?Sized,
+    F: Fetch + ?Sized,
+>(
+    archive_path: &Path,
+    target_dir: &Path,
+    cache_dir: &Path,
+    session_key: Option<&str>,
+    keyring: &K,
+    client: &C,
+    fetch: &F,
+    progress: &mut dyn FnMut(DownloadProgress),
+    cancel: &AtomicBool,
+) -> Result<InstalledPackReport, ImportError> {
+    let target_existed = validate_target_dir(target_dir)?;
+    match detect_install_archive_kind(archive_path)? {
+        PackArchiveKind::Modrinth => install_modrinth_pack(
+            archive_path,
+            target_dir,
+            target_existed,
+            cache_dir,
+            fetch,
+            progress,
+            cancel,
+        ),
+        PackArchiveKind::CurseForge => install_curseforge_pack(
+            archive_path,
+            target_dir,
+            target_existed,
+            cache_dir,
+            session_key,
+            keyring,
+            client,
+            fetch,
+            progress,
+            cancel,
+        ),
+    }
+}
+
+fn detect_install_archive_kind(archive_path: &Path) -> Result<PackArchiveKind, ImportError> {
+    let file = File::open(archive_path)
+        .map_err(|error| ImportError::Io(format!("{}: {error}", archive_path.display())))?;
+    match pack_archive::detect_archive_kind(file).map_err(map_pack_archive_error)? {
+        Some(kind) => Ok(kind),
+        None => Err(ImportError::UnsupportedFormat(format!(
+            "файл «{}» не является сборкой Modrinth (.mrpack) или CurseForge zip",
+            archive_path.display()
+        ))),
+    }
+}
+
+fn install_modrinth_pack<F: Fetch + ?Sized>(
+    archive_path: &Path,
+    target_dir: &Path,
+    target_existed: bool,
+    cache_dir: &Path,
+    fetch: &F,
+    progress: &mut dyn FnMut(DownloadProgress),
+    cancel: &AtomicBool,
+) -> Result<InstalledPackReport, ImportError> {
+    let file = File::open(archive_path)
+        .map_err(|error| ImportError::Io(format!("{}: {error}", archive_path.display())))?;
+    let manifest = pack_archive::read_modrinth_manifest(file).map_err(map_pack_archive_error)?;
+    let staged = stage_modrinth_files(&manifest, cache_dir, fetch, progress, cancel)?;
+    ensure_not_cancelled(
+        cancel.load(Ordering::Relaxed)
+            || staged
+                .iter()
+                .any(|(outcome, _)| matches!(outcome, FileDownloadOutcome::Cancelled { .. })),
+    )?;
+
+    let minecraft_version = manifest.minecraft_version.as_deref().ok_or_else(|| {
+        ImportError::UnsupportedFormat("в манифесте не указана версия Minecraft".to_string())
+    })?;
+    let downloads: Vec<(String, &Path)> = staged
+        .iter()
+        .filter_map(|(outcome, cache_path)| {
+            let cache_path = cache_path.as_deref()?;
+            let path = match outcome {
+                FileDownloadOutcome::Downloaded { path, .. } => path.clone(),
+                FileDownloadOutcome::Cached { path } => path.clone(),
+                _ => return None,
+            };
+            Some((path, cache_path))
+        })
+        .collect();
+    let overrides = match assemble_instance(
+        archive_path,
+        target_dir,
+        &manifest.name,
+        &["overrides", "client-overrides"],
+        minecraft_version,
+        manifest.loader,
+        manifest.loader_version.as_deref(),
+        &downloads,
+    ) {
+        Ok(overrides) => overrides,
+        Err(error) => {
+            cleanup_failed_target(target_dir, target_existed);
+            return Err(error);
+        }
+    };
+
+    let mut downloaded = 0usize;
+    let mut cached = 0usize;
+    let mut skipped_unsupported = 0usize;
+    let mut failed = 0usize;
+    let mut cancelled = 0usize;
+    for (outcome, _) in &staged {
+        match outcome {
+            FileDownloadOutcome::Downloaded { .. } => downloaded += 1,
+            FileDownloadOutcome::Cached { .. } => cached += 1,
+            FileDownloadOutcome::SkippedUnsupported { .. } => skipped_unsupported += 1,
+            FileDownloadOutcome::Failed { .. } => failed += 1,
+            FileDownloadOutcome::Cancelled { .. } => cancelled += 1,
+        }
+    }
+    let total = staged.len();
+    let files: Vec<InstalledFileOutcome> = staged
+        .into_iter()
+        .map(|(outcome, _)| InstalledFileOutcome::Modrinth(outcome))
+        .collect();
+    Ok(InstalledPackReport {
+        pack_name: manifest.name,
+        pack_version: manifest.version_id,
+        instance_path: target_dir.display().to_string(),
+        files,
+        downloaded,
+        cached,
+        skipped_unsupported,
+        failed,
+        cancelled,
+        optional: 0,
+        total,
+        overrides_files: overrides.files,
+        overrides_bytes: overrides.bytes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_curseforge_pack<
+    K: KeyringStore + ?Sized,
+    C: CurseForgeMetadata + ?Sized,
+    F: Fetch + ?Sized,
+>(
+    archive_path: &Path,
+    target_dir: &Path,
+    target_existed: bool,
+    cache_dir: &Path,
+    session_key: Option<&str>,
+    keyring: &K,
+    client: &C,
+    fetch: &F,
+    progress: &mut dyn FnMut(DownloadProgress),
+    cancel: &AtomicBool,
+) -> Result<InstalledPackReport, ImportError> {
+    let file = File::open(archive_path)
+        .map_err(|error| ImportError::Io(format!("{}: {error}", archive_path.display())))?;
+    let manifest = pack_archive::read_curseforge_manifest(file).map_err(map_pack_archive_error)?;
+    let staged = stage_curseforge_files(
+        &manifest,
+        cache_dir,
+        session_key,
+        keyring,
+        client,
+        fetch,
+        progress,
+        cancel,
+    )?;
+    ensure_not_cancelled(
+        cancel.load(Ordering::Relaxed)
+            || staged
+                .iter()
+                .any(|(file, _)| file.status == CurseForgeFileStatus::Cancelled),
+    )?;
+
+    let downloads: Vec<(String, &Path)> = staged
+        .iter()
+        .filter_map(|(file, cache_path)| {
+            if !matches!(
+                file.status,
+                CurseForgeFileStatus::Downloaded | CurseForgeFileStatus::Cached
+            ) {
+                return None;
+            }
+            let cache_path = cache_path.as_deref()?;
+            Some((format!("mods/{}", file.path), cache_path))
+        })
+        .collect();
+    let overrides_prefix = manifest.overrides.as_deref().unwrap_or("overrides");
+    let overrides = match assemble_instance(
+        archive_path,
+        target_dir,
+        &manifest.name,
+        &[overrides_prefix],
+        &manifest.minecraft_version,
+        manifest.loader,
+        manifest.loader_version.as_deref(),
+        &downloads,
+    ) {
+        Ok(overrides) => overrides,
+        Err(error) => {
+            cleanup_failed_target(target_dir, target_existed);
+            return Err(error);
+        }
+    };
+
+    let mut downloaded = 0usize;
+    let mut cached = 0usize;
+    let mut failed = 0usize;
+    let mut cancelled = 0usize;
+    for (file, _) in &staged {
+        match file.status {
+            CurseForgeFileStatus::Downloaded => downloaded += 1,
+            CurseForgeFileStatus::Cached => cached += 1,
+            CurseForgeFileStatus::Failed => failed += 1,
+            CurseForgeFileStatus::Cancelled => cancelled += 1,
+        }
+    }
+    let optional = manifest.files.iter().filter(|file| !file.required).count();
+    let total = staged.len();
+    let files: Vec<InstalledFileOutcome> = staged
+        .into_iter()
+        .map(|(file, _)| InstalledFileOutcome::CurseForge(file))
+        .collect();
+    Ok(InstalledPackReport {
+        pack_name: manifest.name,
+        pack_version: manifest.version,
+        instance_path: target_dir.display().to_string(),
+        files,
+        downloaded,
+        cached,
+        skipped_unsupported: 0,
+        failed,
+        cancelled,
+        optional,
+        total,
+        overrides_files: overrides.files,
+        overrides_bytes: overrides.bytes,
+    })
+}
+
+/// Returns an error if cancellation was observed during staging. Cancellation
+/// is intentionally not re-checked during assembly: copying and override
+/// extraction are fast local operations, so a cancel firing right after this
+/// check lets assembly run to completion by design.
+fn ensure_not_cancelled(cancelled: bool) -> Result<(), ImportError> {
+    if cancelled {
+        Err(ImportError::Download(
+            "Установка отменена: скачивание прервано, целевая папка не изменена".to_string(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_target_dir(target_dir: &Path) -> Result<bool, ImportError> {
+    match fs::metadata(target_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(ImportError::Io(format!(
+            "{}: {error}",
+            target_dir.display()
+        ))),
+        Ok(metadata) => {
+            if !metadata.is_dir() {
+                return Err(ImportError::Install(format!(
+                    "Целевой путь «{}» уже существует и не является папкой; выберите новую или пустую папку",
+                    target_dir.display()
+                )));
+            }
+            let mut entries = fs::read_dir(target_dir)
+                .map_err(|error| ImportError::Io(format!("{}: {error}", target_dir.display())))?;
+            if entries.next().is_some() {
+                return Err(ImportError::Install(format!(
+                    "Целевая папка «{}» уже существует и не пуста; установка возможна только в новую или пустую папку",
+                    target_dir.display()
+                )));
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn cleanup_failed_target(target_dir: &Path, existed: bool) {
+    let _ = fs::remove_dir_all(target_dir);
+    if existed {
+        let _ = fs::create_dir_all(target_dir);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_instance(
+    archive_path: &Path,
+    target_dir: &Path,
+    pack_name: &str,
+    overrides_prefixes: &[&str],
+    minecraft_version: &str,
+    loader: LoaderKind,
+    loader_version: Option<&str>,
+    downloads: &[(String, &Path)],
+) -> Result<pack_archive::ExtractedOverrides, ImportError> {
+    let game_dir = target_dir.join("minecraft");
+    let mods_dir = game_dir.join("mods");
+    fs::create_dir_all(&mods_dir)
+        .map_err(|error| ImportError::Io(format!("{}: {error}", mods_dir.display())))?;
+
+    for (relative, cache_path) in downloads {
+        pack_archive::validate_relative_path(relative, false).map_err(map_pack_archive_error)?;
+        let destination = game_dir.join(relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| ImportError::Io(format!("{}: {error}", parent.display())))?;
+        }
+        fs::copy(cache_path, &destination).map_err(|error| {
+            ImportError::Io(format!(
+                "{} -> {}: {error}",
+                cache_path.display(),
+                destination.display()
+            ))
+        })?;
+    }
+
+    let archive_file = File::open(archive_path)
+        .map_err(|error| ImportError::Io(format!("{}: {error}", archive_path.display())))?;
+    let overrides = pack_archive::extract_overrides(archive_file, overrides_prefixes, &game_dir)
+        .map_err(map_pack_archive_error)?;
+    write_mmc_pack(target_dir, minecraft_version, loader, loader_version)?;
+    write_instance_cfg(target_dir, pack_name)?;
+    Ok(overrides)
+}
+
+fn write_mmc_pack(
+    target_dir: &Path,
+    minecraft_version: &str,
+    loader: LoaderKind,
+    loader_version: Option<&str>,
+) -> Result<(), ImportError> {
+    let mut components = vec![serde_json::json!({
+        "uid": "net.minecraft",
+        "version": minecraft_version,
+    })];
+    let loader_uid = match loader {
+        LoaderKind::Fabric => Some("net.fabricmc.fabric-loader"),
+        LoaderKind::Forge => Some("net.minecraftforge"),
+        LoaderKind::NeoForge => Some("net.neoforged"),
+        LoaderKind::Unknown => None,
+    };
+    if let Some(uid) = loader_uid {
+        let mut component = serde_json::Map::new();
+        component.insert(
+            "uid".to_string(),
+            serde_json::Value::String(uid.to_string()),
+        );
+        if let Some(version) = loader_version
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            component.insert(
+                "version".to_string(),
+                serde_json::Value::String(version.to_string()),
+            );
+        }
+        components.push(serde_json::Value::Object(component));
+    }
+    let document = serde_json::json!({
+        "formatVersion": 1,
+        "components": components,
+    });
+    let mut text = serde_json::to_string_pretty(&document)
+        .map_err(|error| ImportError::Io(format!("mmc-pack.json: {error}")))?;
+    text.push('\n');
+    let path = target_dir.join("mmc-pack.json");
+    fs::write(&path, text).map_err(|error| ImportError::Io(format!("{}: {error}", path.display())))
+}
+
+fn write_instance_cfg(target_dir: &Path, pack_name: &str) -> Result<(), ImportError> {
+    let name = pack_name.replace(['\r', '\n'], " ");
+    let content = format!("[General]\nname={name}\n");
+    let path = target_dir.join("instance.cfg");
+    fs::write(&path, content)
+        .map_err(|error| ImportError::Io(format!("{}: {error}", path.display())))
 }
 
 fn map_pack_archive_error(error: PackArchiveError) -> ImportError {
     match error {
         PackArchiveError::Io(message) => ImportError::Io(message),
         other => ImportError::UnsupportedFormat(other.to_string()),
-    }
-}
-
-fn outcome_to_file_outcome(outcome: TaskOutcome) -> FileDownloadOutcome {
-    match outcome {
-        TaskOutcome::Downloaded { path, bytes, .. } => {
-            FileDownloadOutcome::Downloaded { path, bytes }
-        }
-        TaskOutcome::Cached { path, .. } => FileDownloadOutcome::Cached { path },
-        TaskOutcome::Failed { path, error } => FileDownloadOutcome::Failed {
-            path,
-            reason: error.to_string(),
-        },
-        TaskOutcome::Cancelled { path } => FileDownloadOutcome::Cancelled { path },
     }
 }
 

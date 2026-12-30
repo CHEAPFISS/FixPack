@@ -4,13 +4,18 @@
 mod mcp;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use fixpack_core::domain::overlap_review::ReviewVerdict;
 use fixpack_core::domain::quest::QuestBook;
 use fixpack_core::{
-    FileSnapshot, LoadOptions, LoadedQuestBook, PackAnalysis, PerformanceReport, QuestBackupInfo,
-    QuestIssue, QuestSavePreview, QuestSaveResult, SparkProfileSummary,
+    DownloadProgress, DownloadProgressKind, FileSnapshot, InstalledPackReport, LoadOptions,
+    LoadedQuestBook, OsKeyringStore, PackAnalysis, PerformanceReport, QuestBackupInfo, QuestIssue,
+    QuestSavePreview, QuestSaveResult, SparkProfileSummary,
 };
+use serde::Serialize;
+use tauri::ipc::Channel;
 use tauri::Manager;
 
 /// App-cache root for parsed-index and jar-metadata cache files.
@@ -72,6 +77,134 @@ fn analyze_spark(
         },
     )
     .map_err(|error| error.to_string())
+}
+
+/// Single-install state for the import flow: only one install runs at a time
+/// and `cancel_install` flips the same flag the core scenario polls.
+#[derive(Default)]
+struct InstallState {
+    running: AtomicBool,
+    cancel: AtomicBool,
+}
+
+/// Payload sent to the frontend over the progress channel (mirrors
+/// `adapters::download::DownloadProgress`; those DTOs are not serde-derived).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallProgress {
+    kind: &'static str,
+    path: String,
+    completed_files: usize,
+    total_files: usize,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    error: Option<String>,
+}
+
+impl From<DownloadProgress> for InstallProgress {
+    fn from(progress: DownloadProgress) -> Self {
+        Self {
+            kind: match progress.kind {
+                DownloadProgressKind::Started => "started",
+                DownloadProgressKind::Cached => "cached",
+                DownloadProgressKind::Downloaded => "downloaded",
+                DownloadProgressKind::Failed => "failed",
+                DownloadProgressKind::Cancelled => "cancelled",
+            },
+            path: progress.path,
+            completed_files: progress.completed_files,
+            total_files: progress.total_files,
+            downloaded_bytes: progress.downloaded_bytes,
+            total_bytes: progress.total_bytes,
+            error: progress.error,
+        }
+    }
+}
+
+/// Installs a pack archive into a new/empty instance folder. Long-running and
+/// network-bound, so it runs on a blocking worker; progress events stream over
+/// a Tauri channel. Only one install may run at a time.
+#[tauri::command]
+async fn install_pack(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<InstallState>>,
+    archive_path: String,
+    target_dir: String,
+    api_key: Option<String>,
+    on_progress: Channel<InstallProgress>,
+) -> Result<InstalledPackReport, String> {
+    let state = Arc::clone(state.inner());
+    if state.running.swap(true, Ordering::SeqCst) {
+        return Err(
+            "Установка уже выполняется: дождитесь завершения или отмените текущую установку."
+                .to_string(),
+        );
+    }
+    state.cancel.store(false, Ordering::SeqCst);
+    struct RunningGuard(Arc<InstallState>);
+    impl Drop for RunningGuard {
+        fn drop(&mut self) {
+            self.0.cancel.store(false, Ordering::SeqCst);
+            self.0.running.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = RunningGuard(Arc::clone(&state));
+    let cache_dir = fixpack_cache_dir(&app)
+        .ok_or_else(|| "Не удалось определить папку кэша приложения".to_string())?;
+    let archive = PathBuf::from(archive_path);
+    let target = PathBuf::from(target_dir);
+    let key = api_key
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty());
+    let cancel_state = Arc::clone(&state);
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let mut progress = |event: DownloadProgress| {
+            let _ = on_progress.send(InstallProgress::from(event));
+        };
+        fixpack_core::install_pack(
+            &archive,
+            &target,
+            &cache_dir,
+            key.as_deref(),
+            &mut progress,
+            &cancel_state.cancel,
+        )
+    })
+    .await
+    .map_err(|error| format!("Ошибка установки сборки: {error}"))?;
+    report.map_err(|error| error.to_string())
+}
+
+/// Requests cancellation of the running install (no-op when idle).
+#[tauri::command]
+fn cancel_install(state: tauri::State<'_, Arc<InstallState>>) {
+    if state.running.load(Ordering::SeqCst) {
+        state.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Stores a trimmed, non-empty CurseForge API key in the OS keyring.
+#[tauri::command]
+fn save_curseforge_api_key(key: String) -> Result<(), String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err("Ключ API не может быть пустым".to_string());
+    }
+    fixpack_core::save_api_key(&OsKeyringStore, trimmed).map_err(|error| error.to_string())
+}
+
+/// Deletes the stored CurseForge API key (absent entry is not an error).
+#[tauri::command]
+fn delete_curseforge_api_key() -> Result<(), String> {
+    fixpack_core::delete_api_key(&OsKeyringStore).map_err(|error| error.to_string())
+}
+
+/// Reports whether a CurseForge API key is stored; never returns the key.
+#[tauri::command]
+fn has_curseforge_api_key() -> Result<bool, String> {
+    fixpack_core::load_api_key(&OsKeyringStore)
+        .map(|key| key.is_some())
+        .map_err(|error| error.to_string())
 }
 
 /// Saves an already built report to the path chosen in the save dialog.
@@ -193,10 +326,16 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(mcp::McpState::default())
+        .manage(Arc::new(InstallState::default()))
         .invoke_handler(tauri::generate_handler![
             analyze_pack,
             analyze_fps,
             analyze_spark,
+            install_pack,
+            cancel_install,
+            save_curseforge_api_key,
+            delete_curseforge_api_key,
+            has_curseforge_api_key,
             save_report,
             save_overlap_decision,
             load_quest_book,

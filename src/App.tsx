@@ -82,6 +82,26 @@ export default function App() {
     return map;
   }, [analysis]);
 
+  async function openPackDirectory(directory: string) {
+    setLoading(true);
+    setError(null);
+    setIndexOverride(null);
+    try {
+      const result = await analyzePack(directory);
+      setAnalysis(result);
+      setPerformanceReport(null);
+      setPerformanceError(null);
+      setSparkSummary(null);
+      setSparkError(null);
+      setTab("graph");
+      setSelectedKey(null);
+    } catch (caught) {
+      setError(describeError(caught));
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function handlePick() {
     if (
       questsDirty &&
@@ -97,22 +117,15 @@ export default function App() {
       if (!directory) {
         return;
       }
-      setLoading(true);
-      setError(null);
-      setIndexOverride(null);
-      const result = await analyzePack(directory);
-      setAnalysis(result);
-      setPerformanceReport(null);
-      setPerformanceError(null);
-      setSparkSummary(null);
-      setSparkError(null);
-      setTab("graph");
-      setSelectedKey(null);
+      await openPackDirectory(directory);
     } catch (caught) {
       setError(describeError(caught));
-    } finally {
-      setLoading(false);
     }
+  }
+
+  async function handleOpenInstalled(instancePath: string) {
+    setStatusMessage(null);
+    await openPackDirectory(instancePath);
   }
 
   async function handleExport() {
@@ -159,7 +172,14 @@ export default function App() {
   }
 
   if (!analysis) {
-    return <Welcome loading={loading} error={error} onPick={handlePick} />;
+    return (
+      <Welcome
+        loading={loading}
+        error={error}
+        onPick={handlePick}
+        onOpenInstalled={(instancePath) => void handleOpenInstalled(instancePath)}
+      />
+    );
   }
 
   async function handleDecideOverlap(candidateId: string, verdict: ReviewVerdict | null) {

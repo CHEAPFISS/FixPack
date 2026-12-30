@@ -1,12 +1,12 @@
-//! Local parsing of Modrinth `.mrpack` and CurseForge pack zip archives.
-//!
-//! Only manifest parsing and zip safety checks live here (M4.1); downloading
-//! files and extracting overrides is the next stage. All reads are bounded
-//! (4 MiB manifest, 50k entries), only Stored/Deflated compression is
+//! Local parsing and override extraction for Modrinth `.mrpack` and CurseForge
+//! pack zip archives (M4.1/M4.3a). All reads are bounded (4 MiB manifest, 50k
+//! entries, 1 GiB unpacked overrides), only Stored/Deflated compression is
 //! accepted, symlinks and paths escaping the archive root are rejected.
 
-use std::collections::BTreeMap;
-use std::io::{Read, Seek};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{Read, Seek, Write};
+use std::path::Path;
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -24,6 +24,15 @@ const MODRINTH_MANIFEST: &str = "modrinth.index.json";
 const CURSEFORGE_MANIFEST: &str = "manifest.json";
 const MAX_MANIFEST_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 50_000;
+/// Total unpacked size cap for override extraction (1 GiB).
+const MAX_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Summary of extracted override files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtractedOverrides {
+    pub files: usize,
+    pub bytes: u64,
+}
 
 #[derive(Debug, Error)]
 pub enum PackArchiveError {
@@ -116,6 +125,116 @@ pub fn read_curseforge_manifest<R: Read + Seek>(
     }
     let raw: RawCurseForgeManifest = parse_json(&text, CURSEFORGE_MANIFEST)?;
     map_curseforge_manifest(raw)
+}
+
+/// Extracts files under each prefix (in order, later prefixes overwrite
+/// earlier files) into `target_root`. Archive safety checks are reused
+/// (relative paths, no symlinks, Stored/Deflated only, entry limit) plus a
+/// total unpacked-size cap ([`MAX_UNPACKED_BYTES`]). Returns unique file count
+/// and total bytes written.
+pub fn extract_overrides<R: Read + Seek>(
+    reader: R,
+    prefixes: &[&str],
+    target_root: &Path,
+) -> Result<ExtractedOverrides, PackArchiveError> {
+    extract_overrides_with_limit(reader, prefixes, target_root, MAX_UNPACKED_BYTES)
+}
+
+struct OverrideEntry {
+    index: usize,
+    name: String,
+    relative: String,
+}
+
+fn extract_overrides_with_limit<R: Read + Seek>(
+    reader: R,
+    prefixes: &[&str],
+    target_root: &Path,
+    max_unpacked_bytes: u64,
+) -> Result<ExtractedOverrides, PackArchiveError> {
+    let mut archive = open_archive(reader)?;
+    validate_archive(&mut archive)?;
+    let mut entries = Vec::new();
+    let mut declared_total = 0u64;
+
+    // Preflight every selected entry before creating any directories/files so
+    // a rejected archive leaves the target untouched.
+    for prefix in prefixes {
+        let prefix = prefix.trim_matches('/');
+        if prefix.is_empty() {
+            continue;
+        }
+        let slash_prefix = format!("{prefix}/");
+        for index in 0..archive.len() {
+            let file = archive.by_index(index).map_err(map_zip_error)?;
+            let name = file.name().to_string();
+            if file.is_dir() || name.ends_with('/') {
+                continue;
+            }
+            let Some(relative) = name.strip_prefix(&slash_prefix) else {
+                continue;
+            };
+            if relative.is_empty() {
+                continue;
+            }
+            let relative = relative.to_string();
+            validate_relative_path(&relative, false)?;
+            let new_total = declared_total.saturating_add(file.size());
+            if new_total > max_unpacked_bytes {
+                return Err(PackArchiveError::TooLarge(format!(
+                    "распаковка превышает лимит {max_unpacked_bytes} байт (запись «{name}»)"
+                )));
+            }
+            declared_total = new_total;
+            entries.push(OverrideEntry {
+                index,
+                name,
+                relative,
+            });
+        }
+    }
+
+    let mut extracted_paths = HashSet::new();
+    let mut total_bytes = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    for entry in entries {
+        let mut file = archive.by_index(entry.index).map_err(map_zip_error)?;
+        let destination = target_root.join(&entry.relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| PackArchiveError::Io(format!("{}: {error}", parent.display())))?;
+        }
+        let mut output = fs::File::create(&destination)
+            .map_err(|error| PackArchiveError::Io(format!("{}: {error}", destination.display())))?;
+        let mut written = 0u64;
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|error| PackArchiveError::Io(format!("{}: {error}", entry.name)))?;
+            if read == 0 {
+                break;
+            }
+            let new_written = written.saturating_add(read as u64);
+            if total_bytes.saturating_add(new_written) > max_unpacked_bytes {
+                drop(output);
+                let _ = fs::remove_file(&destination);
+                return Err(PackArchiveError::TooLarge(format!(
+                    "распаковка превышает лимит {max_unpacked_bytes} байт (запись «{}»)",
+                    entry.name
+                )));
+            }
+            output.write_all(&buffer[..read]).map_err(|error| {
+                PackArchiveError::Io(format!("{}: {error}", destination.display()))
+            })?;
+            written = new_written;
+        }
+        total_bytes += written;
+        extracted_paths.insert(entry.relative);
+    }
+    Ok(ExtractedOverrides {
+        files: extracted_paths.len(),
+        bytes: total_bytes,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -547,7 +666,7 @@ fn validate_manifest_path(path: &str, allow_dir: bool) -> Result<(), PackArchive
     Ok(())
 }
 
-fn validate_relative_path(path: &str, allow_dir: bool) -> Result<(), PackArchiveError> {
+pub(crate) fn validate_relative_path(path: &str, allow_dir: bool) -> Result<(), PackArchiveError> {
     if let Err(reason) = relative_path_error(path, allow_dir) {
         return Err(PackArchiveError::UnsafePath(format!(
             "путь «{path}»: {reason}"
@@ -862,6 +981,29 @@ mod tests {
     fn not_zip_is_rejected() {
         let error = read_modrinth_manifest(Cursor::new(b"not a zip".to_vec())).unwrap_err();
         assert!(matches!(error, PackArchiveError::NotArchive(_)));
+    }
+
+    #[test]
+    fn extract_overrides_preflights_size_limit_before_writing() {
+        let bytes = zip_bytes(&[
+            ("modrinth.index.json", VALID_MODRINTH.as_bytes()),
+            ("overrides/config/a.txt", b"hello"),
+            ("overrides/config/b.txt", b"world"),
+        ]);
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("minecraft");
+        let error =
+            extract_overrides_with_limit(Cursor::new(bytes.clone()), &["overrides"], &target, 7)
+                .unwrap_err();
+        assert!(matches!(error, PackArchiveError::TooLarge(_)));
+        assert!(!target.exists());
+
+        let extracted =
+            extract_overrides_with_limit(Cursor::new(bytes), &["overrides"], &target, 10).unwrap();
+        assert_eq!(extracted.files, 2);
+        assert_eq!(extracted.bytes, 10);
+        assert_eq!(fs::read(target.join("config/a.txt")).unwrap(), b"hello");
+        assert_eq!(fs::read(target.join("config/b.txt")).unwrap(), b"world");
     }
 
     #[test]

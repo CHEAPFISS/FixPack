@@ -164,6 +164,43 @@ pub struct CurseForgeDownloadReport {
     pub total: usize,
 }
 
+/// Per-file outcome of installing a pack into an instance. Reuses the
+/// Modrinth and CurseForge download outcome shapes; CurseForge is listed first
+/// because its objects carry `projectId`/`fileId` and must not deserialize as
+/// Modrinth outcomes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum InstalledFileOutcome {
+    CurseForge(CurseForgeDownloadFile),
+    Modrinth(FileDownloadOutcome),
+}
+
+/// Result of assembling a pack archive into a Prism-style instance directory
+/// (`mmc-pack.json` + `minecraft/`). Per-file outcomes keep the statuses from
+/// the download stage; files that failed or were skipped are absent from the
+/// instance while the rest are installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledPackReport {
+    pub pack_name: String,
+    pub pack_version: String,
+    pub instance_path: String,
+    pub files: Vec<InstalledFileOutcome>,
+    pub downloaded: usize,
+    pub cached: usize,
+    pub skipped_unsupported: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    /// Number of optional CurseForge manifest entries (always 0 for Modrinth).
+    pub optional: usize,
+    pub total: usize,
+    /// Number of unique override files extracted into `minecraft/`.
+    pub overrides_files: usize,
+    /// Total bytes written for overrides (includes files overwritten by later prefixes).
+    #[serde(default)]
+    pub overrides_bytes: u64,
+}
+
 /// Detected pack info shown in the header; `loader_version` and
 /// `minecraft_version` come from `mmc-pack.json` when available.
 #[derive(Debug, Clone, Serialize)]

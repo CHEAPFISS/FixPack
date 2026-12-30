@@ -69,7 +69,7 @@ crates/fixpack-mcp/        # MCP-сервер (stdio + HTTP fallback): тран�
   src/main.rs              # CLI: --pack, --index, --cache-dir, --http
   tests/mcp.rs             # тесты протокола, инструментов, HTTP и stdio
 src-tauri/                 # композиция: Tauri-команды, capabilities, конфиг, app-cache
-  src/lib.rs               # analyze_pack, analyze_fps, analyze_spark, save_overlap_decision, save_report + команды книги квестов
+  src/lib.rs               # analyze_pack, analyze_fps, analyze_spark, save_overlap_decision, save_report, install_pack/cancel_install + keyring/книга квестов
   src/mcp.rs               # запуск/остановка/статус sidecar fixpack-mcp
 scripts/
   stage-mcp-sidecar.sh     # staged-бинарник fixpack-mcp для Tauri externalBin
@@ -80,7 +80,7 @@ src/                       # React-фронтенд
   lib/layout.ts            # раскладка графа (слои по глубине зависимостей)
   lib/format.ts            # русские подписи, склонения
   lib/report.ts            # Markdown/JSON отчёт
-  components/              # Welcome, PackHeader, ModGraph, ModNodeView, ModsTab,
+  components/              # Welcome, ImportPack, PackHeader, ModGraph, ModNodeView, ModsTab,
                            # ModDetails, ItemsTab, OverlapsTab, McpPanel, IssuesTab,
                            # QuestsTab (вкладка «Квесты»: канвас, инспектор, валидация, бэкапы),
                            # PerformanceTab (вкладка «Производительность»: сводка конфига, рекомендации,
@@ -178,6 +178,23 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
   ключ в OS keyring (`fixpack` / `curseforge-api-key`), session-ключ перекрывает keyring,
   ключ никогда не пишется в файлы; `CurseForgeDownloadReport` с флагом `optional`
   (`required=false` скачиваются), per-file изоляция `DistributionDisabled`/`NotFound`.
+- Импорт сборок в инстанс (M4.3, `application::install_pack*`, `domain/pack.rs`
+  `InstalledPackReport`/`InstalledFileOutcome`, `crates/fixpack-core/tests/install.rs`):
+  `install_pack` собирает Prism-инстанс в новую/пустую папку (`mmc-pack.json`,
+  `instance.cfg`, `minecraft/mods`, копии скачанных jar, распаковка overrides с лимитом
+  1 ГиБ; overrides перекрывают пути модов); отмена во время скачивания не трогает целевую
+  папку; ошибки отдельных файлов не прерывают остальные, при `failed == total` остаётся
+  валидный пустой инстанс (UI предупреждает, автооткрытия нет).
+  IPC: async `install_pack` (spawn_blocking) с прогрессом через
+  `tauri::ipc::Channel<InstallProgress>`, `cancel_install` (single-install: второй вызов
+  `install_pack` во время установки → ошибка), `save/delete/has_curseforge_api_key`
+  (`OsKeyringStore`, `has` возвращает только bool, ключ не уходит во фронтенд).
+  UI на Welcome: «Импортировать сборку…» (`ImportPack.tsx`) → выбор архива
+  (`pickPackArchiveFile`: `.mrpack`/`.zip`) и новой/пустой папки → опциональный ключ
+  CurseForge (сохранение в keyring) → прогресс (файл, счётчики, байты, отмена) → отчёт
+  (счётчики, failed-файлы с причинами, предупреждение при `failed == total`) → «Открыть
+  сборку» переиспользует `analyze_pack`; загрузки Modrinth/CurseForge отображаются в этом
+  отчёте.
 - Парсеры `fabric.mod.json` (`depends`, `recommends`, `suggests`, `breaks`, `conflicts`,
   `provides`; ленивый разбор control chars внутри JSON-строк — совместимость с Gson/Fabric
   Loader) и `mods.toml` (`[[mods]]`, `[[dependencies.<id>]]`, подстановка
@@ -325,11 +342,14 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
   не кэшируются, ошибки кэша игнорируются). Отдельного кэша скачанных jar по sha1 нет,
   кроме кэша загрузок M4.2a (`<app-cache>/fixpack/downloads/<sha1>.jar`).
 - Загрузки Modrinth (M4.2a): `sha512` из манифеста парсится, но не проверяется (только
-  `sha1` и размер); файлы в кэше при хите не перехешируются (проверяется только размер);
-  отчёт скачивания пока не выводится в UI (M4.3).
+  `sha1` и размер); файлы в кэше при хите не перехешируются (проверяется только размер).
 - Загрузки CurseForge (M4.2b): MD5-хэши (algo 2) не проверяются; `Retry-After` из 429 не
-  используется (фиксированный backoff); отчёты скачивания Modrinth/CurseForge пока не
-  выводятся в UI (M4.3).
+  используется (фиксированный backoff).
+- Импорт сборок (M4.3): одновременно выполняется только одна установка (второй вызов
+  `install_pack` → ошибка); прогресс идёт через `tauri::ipc::Channel`; `has_curseforge_api_key`
+  не возвращает ключ во фронтенд; overrides ограничены 1 ГиБ распакованного объёма;
+  отмена во время скачивания не удаляет уже скачанный кэш; при `failed == total` пустой
+  инстанс остаётся на диске (UI предупреждает, автооткрытия нет).
 - Export-мод собирается через Gradle wrapper (`./gradlew build` из `tools/fixpack-export/`)
   и CI-джобу `export-mod` (JDK 17/21, артефакты jar); первая сборка требует сети.
   Проверка в игре на 1.20.1/1.21.1 выполняется вручную; формат и ограничения —
@@ -406,15 +426,15 @@ cd tools/fixpack-export && ./gradlew build  # export-мод: JDK 17/21, перв
 
 Подробный план — `docs/PLAN.md`. Текущий порядок работ: п.4 (оптимизация FPS) — в работе
 (остатки: Spark-логи §6.2, sodium/iris-конфиги, environment); затем хвосты квестов
-(п.3, см. ограничения), M4 (п.2) — в работе (M4.1/M4.2a/M4.2b готовы), затем конфликты v2/ИИ (п.5).
+(п.3, см. ограничения), затем конфликты v2/ИИ (п.5). M4 (п.2) закрыт (M4.1/M4.2a/M4.2b/M4.3).
 
 1. **Индекс предметов + повторы функционала** — DoD закрыт (export-мод 0.2.0 с
    `creativeTab`, кэш по sha1, фильтры предметов и повторов, Jaccard, сигнатуры jar с
    lang-ключами, многосигнальный скоринг с `low`, MCP-сервер вердиктов ИИ, ручные
    решения). Этап 1D (токен-эффективность MCP) закрыт; следующий шаг — остатки этапа 2 (см. ограничения).
-2. **M4:** импорт `.mrpack` (Modrinth) и CurseForge zip — разбор манифестов (M4.1),
-   движок скачивания Modrinth (M4.2a) и CurseForge API/keyring (M4.2b) готовы; остаётся
-   M4.3 (сборка инстанса, UI, доки README/PLAN).
+2. **M4:** импорт `.mrpack` (Modrinth) и CurseForge zip — закрыт: разбор манифестов
+   (M4.1), движок скачивания Modrinth (M4.2a), CurseForge API/keyring (M4.2b), сборка
+   инстанса, IPC/UI и доки (M4.3); следующий шаг — конфликты v2/ИИ (п.5).
 3. **Квесты FTB Quests (1.20.x/1.21.x)** — основная часть реализована: домен, SNBT-адаптер,
    импорт/валидация, редактор базовых и специализированных типов задач/наград, главы и
    группы, переносы квестов между главами, ссылки и изображения глав, редактор переводов,

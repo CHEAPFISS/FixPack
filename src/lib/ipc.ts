@@ -1,10 +1,12 @@
 /**
  * Single boundary to Tauri: `invoke` calls and native dialogs live only here.
  */
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
 import type {
+  DownloadProgress,
+  InstalledPackReport,
   LoadedQuestBook,
   McpServerStatus,
   PackAnalysis,
@@ -27,6 +29,68 @@ export async function pickPackDirectory(): Promise<string | null> {
     title: "Выберите инстанс или папку сборки",
   });
   return typeof selected === "string" ? selected : null;
+}
+
+/** Returns the selected pack archive (`.mrpack`/`.zip`) path or `null`. */
+export async function pickPackArchiveFile(): Promise<string | null> {
+  const selected = await open({
+    multiple: false,
+    title: "Выберите архив сборки",
+    filters: [
+      { name: "Сборка Modrinth (.mrpack)", extensions: ["mrpack"] },
+      { name: "Сборка CurseForge (.zip)", extensions: ["zip"] },
+    ],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+/** Returns the chosen target directory for pack installation or `null`. */
+export async function pickInstallTargetDirectory(): Promise<string | null> {
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: "Выберите новую или пустую папку для установки сборки",
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+/**
+ * Installs a pack archive into a new/empty instance directory. Progress events
+ * arrive through a Tauri channel; resolve returns the final installation report.
+ */
+export function installPack(
+  archivePath: string,
+  targetDir: string,
+  apiKey: string | null,
+  onProgress: (progress: DownloadProgress) => void,
+): Promise<InstalledPackReport> {
+  const channel = new Channel<DownloadProgress>(onProgress);
+  return invoke<InstalledPackReport>("install_pack", {
+    archivePath,
+    targetDir,
+    apiKey,
+    onProgress: channel,
+  });
+}
+
+/** Requests cancellation of the running pack installation (no-op when idle). */
+export function cancelInstall(): Promise<void> {
+  return invoke("cancel_install");
+}
+
+/** Stores a trimmed non-empty CurseForge API key in the OS keyring. */
+export function saveCurseForgeApiKey(key: string): Promise<void> {
+  return invoke("save_curseforge_api_key", { key });
+}
+
+/** Deletes the stored CurseForge API key from the OS keyring. */
+export function deleteCurseForgeApiKey(): Promise<void> {
+  return invoke("delete_curseforge_api_key");
+}
+
+/** Reports whether a CurseForge API key is stored (never returns the key). */
+export function hasCurseForgeApiKey(): Promise<boolean> {
+  return invoke<boolean>("has_curseforge_api_key");
 }
 
 /** Returns an explicitly chosen `fixpack-index.json` path or `null`. */

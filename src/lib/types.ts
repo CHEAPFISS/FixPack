@@ -827,3 +827,67 @@ export interface SparkProfileSummary {
   modShare: ModShare[];
   correlatedMods: string[];
 }
+
+
+// ---------------------------------------------------------------------------
+// Pack installation (M4.3, mirrors `domain::pack` / download progress DTO)
+// ---------------------------------------------------------------------------
+
+export type DownloadProgressKind =
+  | "started"
+  | "cached"
+  | "downloaded"
+  | "failed"
+  | "cancelled";
+
+export interface DownloadProgress {
+  kind: DownloadProgressKind;
+  path: string;
+  completedFiles: number;
+  totalFiles: number;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  error: string | null;
+}
+
+export type FileDownloadOutcome =
+  | { status: "downloaded"; path: string; bytes: number }
+  | { status: "cached"; path: string }
+  | { status: "skippedUnsupported"; path: string }
+  | { status: "failed"; path: string; reason: string }
+  | { status: "cancelled"; path: string };
+
+export type CurseForgeFileStatus =
+  | "downloaded"
+  | "cached"
+  | "failed"
+  | "cancelled";
+
+export interface CurseForgeDownloadFile {
+  projectId: number;
+  fileId: number;
+  path: string;
+  optional: boolean;
+  status: CurseForgeFileStatus;
+  bytes?: number;
+  reason?: string;
+}
+
+/** Untagged serde union: CurseForge entries carry `projectId`. */
+export type InstalledFileOutcome = CurseForgeDownloadFile | FileDownloadOutcome;
+
+export interface InstalledPackReport {
+  packName: string;
+  packVersion: string;
+  instancePath: string;
+  files: InstalledFileOutcome[];
+  downloaded: number;
+  cached: number;
+  skippedUnsupported: number;
+  failed: number;
+  cancelled: number;
+  optional: number;
+  total: number;
+  overridesFiles: number;
+  overridesBytes: number;
+}
