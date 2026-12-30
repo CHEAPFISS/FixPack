@@ -118,12 +118,13 @@ pub struct LoadedQuestBook {
     pub metadata: QuestBookMetadata,
 }
 
-/// Предпросмотр сохранения: какие файлы изменятся/добавятся и конфликты.
+/// Предпросмотр сохранения: какие файлы изменятся/добавятся/удалятся и конфликты.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestSavePreview {
     pub changed_files: Vec<String>,
     pub added_files: Vec<String>,
+    pub removed_files: Vec<String>,
     pub conflicts: Vec<String>,
 }
 
@@ -133,6 +134,7 @@ pub struct QuestSavePreview {
 pub struct QuestSaveResult {
     pub backup_path: Option<String>,
     pub changed_files: Vec<String>,
+    pub removed_files: Vec<String>,
     /// Свежее состояние книги с новыми снимками файлов для следующего сохранения.
     pub reimported: LoadedQuestBook,
     /// Результат повторной валидации перечитанной книги (без индекса).
@@ -2835,6 +2837,7 @@ enum PlannedAction {
     Unchanged,
     Changed,
     Added,
+    Removed,
 }
 
 #[derive(Debug)]
@@ -3054,6 +3057,46 @@ fn plan_files(
         });
     }
 
+    // Удалённые главы: файл был в снимках импорта (значит, принадлежал книге),
+    // но главы с таким filename больше нет в книге. Внешне изменённый/удалённый
+    // файл уже помечен конфликтом выше и не удаляется.
+    let book_chapter_files: HashSet<String> = book
+        .chapters
+        .iter()
+        .map(|chapter| format!("chapters/{}.snbt", chapter.filename))
+        .collect();
+    let mut removed_chapters: Vec<(String, PathBuf)> = Vec::new();
+    for snapshot in snapshots {
+        let relative = snapshot.relative_path.as_str();
+        let Some(stem) = relative
+            .strip_prefix("chapters/")
+            .and_then(|rest| rest.strip_suffix(".snbt"))
+        else {
+            continue;
+        };
+        if stem.is_empty() || stem.contains('/') || book_chapter_files.contains(relative) {
+            continue;
+        }
+        if conflicted.contains(relative) {
+            continue;
+        }
+        let path = snapshot_relative_path(quests_dir, snapshot);
+        check_safe_path(quests_dir, &root_canonical, &path)?;
+        if !path.is_file() {
+            continue;
+        }
+        removed_chapters.push((relative.to_string(), path));
+    }
+    removed_chapters.sort_by(|left, right| left.0.cmp(&right.0));
+    for (relative_path, path) in removed_chapters {
+        planned.push(PlannedFile {
+            relative_path,
+            path,
+            value: SnbtValue::Compound(Vec::new()),
+            action: PlannedAction::Removed,
+        });
+    }
+
     // reward_tables/*.snbt
     let mut tables: Vec<&RewardTable> = book.reward_tables.iter().collect();
     tables.sort_by(|left, right| left.filename.cmp(&right.filename));
@@ -3191,18 +3234,40 @@ pub fn preview_quest_book_save(
     let (planned, conflicts) = plan_files(&quests_dir, book, snapshots)?;
     let mut changed_files = Vec::new();
     let mut added_files = Vec::new();
+    let mut removed_files = Vec::new();
     for file in planned {
         match file.action {
             PlannedAction::Unchanged => {}
             PlannedAction::Changed => changed_files.push(file.relative_path),
             PlannedAction::Added => added_files.push(file.relative_path),
+            PlannedAction::Removed => removed_files.push(file.relative_path),
         }
     }
     Ok(QuestSavePreview {
         changed_files,
         added_files,
+        removed_files,
         conflicts,
     })
+}
+
+/// Дополняет ошибку записи/удаления после создания бэкапа: часть изменений
+/// уже могла примениться, поэтому следующее сохранение без перечитывания дало
+/// бы ложный конфликт. Возвращает путь бэкапа для ручного восстановления.
+fn partial_save_error(error: QuestBookError, backup_path: &str) -> QuestBookError {
+    let hint =
+        format!("часть изменений уже применена; перечитайте книгу с диска (бэкап: {backup_path})");
+    match error {
+        QuestBookError::Io { path, message } => QuestBookError::Io {
+            path,
+            message: format!("{message}; {hint}"),
+        },
+        QuestBookError::Write { path, message } => QuestBookError::Write {
+            path,
+            message: format!("{message}; {hint}"),
+        },
+        other => other,
+    }
 }
 
 /// Сохраняет книгу: проверяет конфликты, делает бэкап, пишет только
@@ -3224,15 +3289,20 @@ pub fn save_quest_book(
     }
     let to_write: Vec<&PlannedFile> = planned
         .iter()
-        .filter(|file| file.action != PlannedAction::Unchanged)
+        .filter(|file| matches!(file.action, PlannedAction::Changed | PlannedAction::Added))
+        .collect();
+    let to_remove: Vec<&PlannedFile> = planned
+        .iter()
+        .filter(|file| file.action == PlannedAction::Removed)
         .collect();
 
-    if to_write.is_empty() {
+    if to_write.is_empty() && to_remove.is_empty() {
         let loaded = load_quest_book(path)?;
         let issues = validate_book(&loaded.book, None);
         return Ok(QuestSaveResult {
             backup_path: None,
             changed_files: Vec::new(),
+            removed_files: Vec::new(),
             issues,
             reimported: loaded,
         });
@@ -3242,10 +3312,26 @@ pub fn save_quest_book(
     let backup_path = backup.display().to_string();
     let mut changed_files = Vec::new();
     for file in to_write {
-        check_safe_path(&quests_dir, &root_canonical, &file.path)?;
+        check_safe_path(&quests_dir, &root_canonical, &file.path)
+            .map_err(|error| partial_save_error(error, &backup_path))?;
         let text = snbt::write(&file.value, false);
-        write_atomic(&file.path, &text)?;
+        write_atomic(&file.path, &text).map_err(|error| partial_save_error(error, &backup_path))?;
         changed_files.push(file.relative_path.clone());
+    }
+    let mut removed_files = Vec::new();
+    for file in to_remove {
+        check_safe_path(&quests_dir, &root_canonical, &file.path)
+            .map_err(|error| partial_save_error(error, &backup_path))?;
+        match fs::remove_file(&file.path) {
+            Ok(()) => removed_files.push(file.relative_path.clone()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(partial_save_error(
+                    io_error(&file.path, error.to_string()),
+                    &backup_path,
+                ))
+            }
+        }
     }
 
     let loaded = load_quest_book(path)?;
@@ -3253,6 +3339,7 @@ pub fn save_quest_book(
     Ok(QuestSaveResult {
         backup_path: Some(backup_path),
         changed_files,
+        removed_files,
         issues,
         reimported: loaded,
     })

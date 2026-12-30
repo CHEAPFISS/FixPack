@@ -26,26 +26,35 @@ import {
   saveQuestBook,
   validateQuestBook,
 } from "../lib/ipc";
+import { plural } from "../lib/format";
 import {
   BASIC_REWARD_KINDS,
   BASIC_TASK_KINDS,
   addDependency,
   chapterDisplayTitle,
+  chapterFilenameFor,
   collectUsedIds,
+  createChapter,
+  createChapterGroup,
   createQuest,
   createReward,
   createTask,
   defaultItemTaskFields,
   duplicateQuest,
   generateHexId,
+  groupKeyOf,
+  groupRefFromId,
   inlineText,
   isQuestEditorDirty,
   isUnknownRewardKind,
   isUnknownTaskKind,
   itemIdOf,
+  nextChapterOrderIndex,
   questDisplayTitle,
   questEditorReducer,
   initialQuestEditorState,
+  removeChapter,
+  removeChapterGroup,
   setItemId,
   textDisplay,
   updateChapter,
@@ -356,6 +365,70 @@ function CommitNumberInput({ value, onCommit, step = 1 }: CommitNumberInputProps
         }
       }}
     />
+  );
+}
+
+interface CommitOptionalPositiveNumberInputProps {
+  value: number | null;
+  onCommit: (value: number | null) => void;
+  placeholder?: string;
+}
+
+function CommitOptionalPositiveNumberInput({
+  value,
+  onCommit,
+  placeholder,
+}: CommitOptionalPositiveNumberInputProps) {
+  const propValue = value !== null ? String(value) : "";
+  const [draft, setDraft] = useState(propValue);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    setDraft(propValue);
+    setError(null);
+  }, [propValue]);
+  return (
+    <>
+      <input
+        type="text"
+        inputMode="decimal"
+        value={draft}
+        placeholder={placeholder}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          if (error) {
+            setError(null);
+          }
+        }}
+        onBlur={() => {
+          if (draft === propValue) {
+            return;
+          }
+          const trimmed = draft.trim();
+          if (trimmed.length === 0) {
+            setError(null);
+            onCommit(null);
+            return;
+          }
+          const parsed = Number(trimmed);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            setError(null);
+            onCommit(parsed);
+          } else {
+            setError("Введите положительное число");
+          }
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.currentTarget.blur();
+          } else if (event.key === "Escape") {
+            setDraft(propValue);
+            setError(null);
+            event.currentTarget.blur();
+          }
+        }}
+      />
+      {error && <span className="error-text">{error}</span>}
+    </>
   );
 }
 
@@ -707,6 +780,139 @@ function Inspector({ book, chapter, quest, readOnly, onChange }: InspectorProps)
   );
 }
 
+interface ChapterInspectorProps {
+  book: QuestBook;
+  chapter: Chapter;
+  readOnly: boolean;
+  onChange: (nextBook: QuestBook) => void;
+}
+
+function ChapterInspector({
+  book,
+  chapter,
+  readOnly,
+  onChange,
+}: ChapterInspectorProps) {
+  const update = (updater: (current: Chapter) => Chapter) =>
+    onChange(updateChapter(book, chapter.id, updater));
+  const currentGroup = groupKeyOf(chapter.group);
+  const groups: Array<{ id: string; title: string }> = [
+    { id: "", title: "Без группы" },
+    ...book.chapterGroups.map((group) => ({
+      id: group.id.toUpperCase(),
+      title: textDisplay(group.title, book, group.id),
+    })),
+  ];
+  if (currentGroup && !groups.some((group) => group.id === currentGroup)) {
+    groups.push({ id: currentGroup, title: `${currentGroup} (нет в книге)` });
+  }
+
+  return (
+    <aside className="quest-inspector">
+      <div className="quest-inspector-header">
+        <div>
+          <h3>{chapterDisplayTitle(book, chapter)}</h3>
+          <div className="mono muted">{chapter.id}</div>
+        </div>
+        <span className="chip">Глава</span>
+      </div>
+      <fieldset className="quest-inspector-body" disabled={readOnly}>
+        <section className="quest-section">
+          <h4>Глава</h4>
+          <label className="quest-field">
+            Заголовок
+            <CommitInput
+              value={textDisplay(chapter.title, book)}
+              onCommit={(value) =>
+                update((current) => ({ ...current, title: inlineText(value, false) }))
+              }
+            />
+          </label>
+          <label className="quest-field">
+            Подзаголовок
+            <CommitTextarea
+              rows={2}
+              value={textDisplay(chapter.subtitle, book)}
+              onCommit={(value) =>
+                update((current) => ({ ...current, subtitle: inlineText(value, true) }))
+              }
+            />
+          </label>
+          <label className="quest-field">
+            Группа
+            <select
+              value={currentGroup}
+              onChange={(event) =>
+                update((current) => ({
+                  ...current,
+                  group: groupRefFromId(event.target.value),
+                }))
+              }
+            >
+              {groups.map((group) => (
+                <option key={group.id || "__default"} value={group.id}>
+                  {group.title}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="quest-field-row">
+            <label className="quest-field">
+              Порядок
+              <CommitNumberInput
+                value={chapter.orderIndex}
+                step={1}
+                onCommit={(value) =>
+                  update((current) => ({ ...current, orderIndex: Math.trunc(value) }))
+                }
+              />
+            </label>
+            <label className="quest-field">
+              Файл
+              <input
+                type="text"
+                className="mono"
+                value={`${chapter.filename}.snbt`}
+                readOnly
+                disabled
+              />
+            </label>
+          </div>
+          <div className="quest-field-row">
+            <label className="quest-field">
+              Форма квестов по умолчанию
+              <CommitInput
+                value={chapter.defaultQuestShape ?? ""}
+                placeholder="square"
+                onCommit={(value) =>
+                  update((current) => ({
+                    ...current,
+                    defaultQuestShape: value.trim() ? value.trim() : null,
+                  }))
+                }
+              />
+            </label>
+            <label className="quest-field">
+              Размер квестов по умолчанию
+              <CommitOptionalPositiveNumberInput
+                value={chapter.defaultQuestSize}
+                placeholder="1.0"
+                onCommit={(value) =>
+                  update((current) => ({ ...current, defaultQuestSize: value }))
+                }
+              />
+            </label>
+          </div>
+          <div className="muted quest-chapter-hint">
+            Имя файла задаётся при создании главы; переименование файла главы пока не
+            поддерживается.
+          </div>
+        </section>
+      </fieldset>
+    </aside>
+  );
+}
+
 interface TaskEditorProps {
   book: QuestBook;
   task: QuestTask;
@@ -948,6 +1154,7 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
   const [lastSave, setLastSave] = useState<{
     backupPath: string | null;
     changedFiles: string[];
+    removedFiles: string[];
   } | null>(null);
   const [backupsOpen, setBackupsOpen] = useState(false);
   const [backups, setBackups] = useState<QuestBackupInfo[]>([]);
@@ -1111,8 +1318,6 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
       return [];
     }
     const needle = sidebarQuery.trim().toLowerCase();
-    const groupKey = (chapterItem: Chapter) =>
-      (chapterItem.group.target ?? chapterItem.group.raw.trim()).toUpperCase();
     const groupDefinitions = [
       { id: "", title: "Без группы" },
       ...book.chapterGroups.map((group) => ({
@@ -1152,22 +1357,25 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
     const groups: ChapterGroupView[] = [];
     for (const definition of groupDefinitions) {
       const chapters = chapterHits
-        .filter((hit) => groupKey(hit.chapter) === definition.id)
+        .filter((hit) => groupKeyOf(hit.chapter.group) === definition.id)
         .sort(
           (a, b) =>
             a.chapter.orderIndex - b.chapter.orderIndex ||
             a.title.localeCompare(b.title, "ru"),
         );
-      if (chapters.length > 0) {
+      const namedEmptyMatch =
+        definition.id !== "" &&
+        (needle.length === 0 || definition.title.toLowerCase().includes(needle));
+      if (chapters.length > 0 || namedEmptyMatch) {
         groups.push({ id: definition.id, title: definition.title, chapters });
       }
     }
     const knownGroupIds = new Set(groupDefinitions.map((group) => group.id));
     const unknownGroupIds = new Set(
-      chapterHits.map((hit) => groupKey(hit.chapter)).filter((id) => !knownGroupIds.has(id)),
+      chapterHits.map((hit) => groupKeyOf(hit.chapter.group)).filter((id) => !knownGroupIds.has(id)),
     );
     for (const groupId of unknownGroupIds) {
-      const chapters = chapterHits.filter((hit) => groupKey(hit.chapter) === groupId);
+      const chapters = chapterHits.filter((hit) => groupKeyOf(hit.chapter.group) === groupId);
       if (chapters.length > 0) {
         groups.push({ id: groupId, title: groupId || "Без группы", chapters });
       }
@@ -1330,6 +1538,119 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
       setSelectedQuestIds([questId]);
       setFocusedQuestId(questId);
     } else {
+      setSelectedQuestIds([]);
+      setFocusedQuestId(null);
+    }
+  }
+
+  function handleAddChapter() {
+    if (!book) {
+      return;
+    }
+    const used = collectUsedIds(book);
+    const id = generateHexId(
+      used,
+      `chapter-new:${Date.now()}:${Math.random()}`,
+    );
+    const filename = chapterFilenameFor(
+      id,
+      book.chapters.map((item) => item.filename),
+    );
+    const orderIndex = nextChapterOrderIndex(book, "");
+    const created = createChapter(id, filename, "", orderIndex);
+    commit({ ...book, chapters: [...book.chapters, created] });
+    setSelectedChapterId(id);
+    setSelectedQuestIds([]);
+    setFocusedQuestId(null);
+  }
+
+  function handleAddGroup() {
+    if (!book) {
+      return;
+    }
+    const used = collectUsedIds(book);
+    const id = generateHexId(
+      used,
+      `chapter-group-new:${Date.now()}:${Math.random()}`,
+    );
+    const created = createChapterGroup(id);
+    commit({ ...book, chapterGroups: [...book.chapterGroups, created] });
+  }
+
+  function handleRenameGroup(groupId: string) {
+    if (!book) {
+      return;
+    }
+    const group = book.chapterGroups.find(
+      (item) => item.id.toUpperCase() === groupId.toUpperCase(),
+    );
+    if (!group) {
+      return;
+    }
+    const current = textDisplay(group.title, book, group.id);
+    const entered = window.prompt("Название группы", current);
+    if (entered === null) {
+      return;
+    }
+    const trimmed = entered.trim();
+    if (trimmed.length === 0) {
+      return;
+    }
+    const title = inlineText(trimmed, false);
+    commit({
+      ...book,
+      chapterGroups: book.chapterGroups.map((item) =>
+        item.id === group.id ? { ...item, title } : item,
+      ),
+    });
+  }
+
+  function handleDeleteGroup(groupId: string) {
+    if (!book) {
+      return;
+    }
+    const group = book.chapterGroups.find(
+      (item) => item.id.toUpperCase() === groupId.toUpperCase(),
+    );
+    if (!group) {
+      return;
+    }
+    const title = textDisplay(group.title, book, group.id);
+    const key = groupKeyOf({ target: group.id, raw: group.id });
+    const count = book.chapters.filter(
+      (item) => groupKeyOf(item.group) === key,
+    ).length;
+    const message =
+      count > 0
+        ? `Удалить группу «${title}»? Главы этой группы (${count}) перейдут в «Без группы».`
+        : `Удалить группу «${title}»?`;
+    if (!window.confirm(message)) {
+      return;
+    }
+    commit(removeChapterGroup(book, group.id));
+  }
+
+  function handleDeleteChapter(chapterId: string) {
+    if (!book) {
+      return;
+    }
+    const target = book.chapters.find((item) => item.id === chapterId);
+    if (!target) {
+      return;
+    }
+    const title = chapterDisplayTitle(book, target);
+    const count = target.quests.length;
+    const message =
+      count > 0
+        ? `Глава «${title}» содержит ${count} ${plural(count, "квест", "квеста", "квестов")} — они будут удалены. Удалить главу?`
+        : `Удалить главу «${title}»?`;
+    if (!window.confirm(message)) {
+      return;
+    }
+    const next = removeChapter(book, target.id);
+    commit(next);
+    if (selectedChapterId === target.id) {
+      setSelectedChapterId(next.chapters[0]?.id ?? null);
       setSelectedQuestIds([]);
       setFocusedQuestId(null);
     }
@@ -1508,10 +1829,15 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
       setLastSave({
         backupPath: result.backupPath,
         changedFiles: result.changedFiles,
+        removedFiles: result.removedFiles,
       });
       setStatusMessage(
-        result.changedFiles.length > 0
-          ? `Книга сохранена: файлов изменено ${result.changedFiles.length}.`
+        result.changedFiles.length > 0 || result.removedFiles.length > 0
+          ? `Книга сохранена: файлов изменено ${result.changedFiles.length}${
+              result.removedFiles.length > 0
+                ? `, удалено ${result.removedFiles.length}`
+                : ""
+            }.`
           : "Изменений нет — файлы не записывались.",
       );
     } catch (caught) {
@@ -1712,6 +2038,9 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
       {lastSave && (
         <div className="quests-banner quest-status-banner">
           Сохранено: {lastSave.changedFiles.length > 0 ? lastSave.changedFiles.join(", ") : "без изменений"}
+          {lastSave.removedFiles.length > 0
+            ? ` · удалено: ${lastSave.removedFiles.join(", ")}`
+            : ""}
           {lastSave.backupPath ? ` · бэкап: ${lastSave.backupPath}` : ""}
           <button
             type="button"
@@ -1734,6 +2063,24 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
 
       <div className="quests-layout">
         <aside className="quests-sidebar">
+          <div className="quest-sidebar-actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={readOnly}
+              onClick={handleAddChapter}
+            >
+              Добавить главу
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={readOnly}
+              onClick={handleAddGroup}
+            >
+              Добавить группу
+            </button>
+          </div>
           <input
             className="search-input"
             type="search"
@@ -1744,39 +2091,85 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
           {sidebarGroups.length === 0 ? (
             <div className="quests-empty-hint">Ничего не найдено.</div>
           ) : (
-            sidebarGroups.map((group) => (
-              <div className="quest-group" key={group.id || "__default"}>
-                <div className="quest-group-title">{group.title}</div>
-                {group.chapters.map((hit) => (
-                  <div key={hit.chapter.id}>
-                    <button
-                      type="button"
-                      className={`quest-chapter-btn ${
-                        hit.chapter.id === selectedChapterId ? "active" : ""
-                      }`}
-                      onClick={() => handleSelectChapter(hit.chapter.id)}
-                    >
-                      <span className="wrap">{hit.title}</span>
-                      <span className="quest-chapter-count">{hit.chapter.quests.length}</span>
-                    </button>
-                    {sidebarQuery.trim().length > 0 && hit.matchingQuests.length > 0 && (
-                      <div className="quest-chapter-quests">
-                        {hit.matchingQuests.slice(0, 12).map((memoryQuest) => (
-                          <button
-                            key={memoryQuest.id}
-                            type="button"
-                            className="quest-chapter-quest"
-                            onClick={() => handleSelectChapter(hit.chapter.id, memoryQuest.id)}
-                          >
-                            {questDisplayTitle(book, memoryQuest)}
-                          </button>
-                        ))}
+            sidebarGroups.map((group) => {
+              const groupExists = book.chapterGroups.some(
+                (item) => item.id.toUpperCase() === group.id,
+              );
+              return (
+                <div className="quest-group" key={group.id || "__default"}>
+                  <div className="quest-group-head">
+                    <div className="quest-group-title">{group.title}</div>
+                    {group.id !== "" && groupExists && (
+                      <div className="quest-group-actions">
+                        <button
+                          type="button"
+                          className="icon-button quest-icon-small"
+                          title="Переименовать группу"
+                          aria-label={`Переименовать группу ${group.title}`}
+                          disabled={readOnly}
+                          onClick={() => handleRenameGroup(group.id)}
+                        >
+                          ✎
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-button quest-icon-small"
+                          title="Удалить группу"
+                          aria-label={`Удалить группу ${group.title}`}
+                          disabled={readOnly}
+                          onClick={() => handleDeleteGroup(group.id)}
+                        >
+                          ×
+                        </button>
                       </div>
                     )}
                   </div>
-                ))}
-              </div>
-            ))
+                  {group.chapters.map((hit) => (
+                    <div key={hit.chapter.id}>
+                      <div className="quest-chapter-row">
+                        <button
+                          type="button"
+                          className={`quest-chapter-btn ${
+                            hit.chapter.id === selectedChapterId ? "active" : ""
+                          }`}
+                          onClick={() => handleSelectChapter(hit.chapter.id)}
+                        >
+                          <span className="wrap">{hit.title}</span>
+                          <span className="quest-chapter-count">
+                            {hit.chapter.quests.length}
+                          </span>
+                        </button>
+                        {!readOnly && (
+                          <button
+                            type="button"
+                            className="icon-button quest-icon-small"
+                            title="Удалить главу"
+                            aria-label={`Удалить главу ${hit.title}`}
+                            onClick={() => handleDeleteChapter(hit.chapter.id)}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                      {sidebarQuery.trim().length > 0 && hit.matchingQuests.length > 0 && (
+                        <div className="quest-chapter-quests">
+                          {hit.matchingQuests.slice(0, 12).map((memoryQuest) => (
+                            <button
+                              key={memoryQuest.id}
+                              type="button"
+                              className="quest-chapter-quest"
+                              onClick={() => handleSelectChapter(hit.chapter.id, memoryQuest.id)}
+                            >
+                              {questDisplayTitle(book, memoryQuest)}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              );
+            })
           )}
         </aside>
 
@@ -2005,12 +2398,19 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
             readOnly={readOnly}
             onChange={commit}
           />
+        ) : chapter && selectedQuestIds.length === 0 ? (
+          <ChapterInspector
+            book={book}
+            chapter={chapter}
+            readOnly={readOnly}
+            onChange={commit}
+          />
         ) : (
           <aside className="quest-inspector">
             <div className="quest-empty-hint">
               {selectedQuestIds.length > 1
                 ? `Выбрано квестов: ${selectedQuestIds.length}. Для редактирования выберите один квест.`
-                : "Выберите квест на канвасе, чтобы открыть инспектор."}
+                : "Выберите квест на канвасе или главу слева, чтобы открыть инспектор."}
             </div>
             <div className="quest-empty-hint">
               {issueSeverityMap.size > 0
@@ -2027,8 +2427,8 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
             <h3>Сохранение книги квестов</h3>
             <div className="quest-reminder-chip">Перед сохранением закройте игру</div>
             <p className="muted">
-              Будут записаны только изменённые/добавленные файлы. Перед записью будет
-              создана полная копия папки квестов.
+              Будут записаны только изменённые/добавленные файлы, удалены — только
+              удалённые главы. Перед записью будет создана полная копия папки квестов.
             </p>
             <div className="quest-save-section">
               <strong>Изменяемые файлы</strong>
@@ -2051,6 +2451,20 @@ export function QuestsTab({ packPath, indexPath, onDirtyChange }: QuestsTabProps
               ) : (
                 <ul className="modal-list">
                   {saveDialog.addedFiles.map((file) => (
+                    <li key={file} className="mono">
+                      {file}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div className="quest-save-section">
+              <strong>Удаляемые файлы</strong>
+              {saveDialog.removedFiles.length === 0 ? (
+                <div className="muted">Нет</div>
+              ) : (
+                <ul className="modal-list">
+                  {saveDialog.removedFiles.map((file) => (
                     <li key={file} className="mono">
                       {file}
                     </li>

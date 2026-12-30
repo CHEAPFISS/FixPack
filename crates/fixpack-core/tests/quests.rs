@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fixpack_core::domain::quest::{
-    Chapter, HexId, ItemStackValue, Quest, QuestBookProfile, QuestTaskKind, QuestText,
+    Chapter, ChapterGroup, GroupRef, HexId, ItemStackValue, Quest, QuestBookProfile, QuestTaskKind,
+    QuestText,
 };
 use fixpack_core::{
     list_quest_backups, load_quest_book, preview_quest_book_save, restore_quest_backup,
@@ -35,6 +36,35 @@ fn write_file(base: &Path, relative: &str, content: &str) {
 
 fn read_file(base: &Path, relative: &str) -> String {
     fs::read_to_string(base.join(relative)).unwrap()
+}
+
+fn empty_chapter(id: &str, filename: &str, group: &str) -> Chapter {
+    Chapter {
+        id: HexId::parse(id).unwrap(),
+        filename: filename.to_string(),
+        group: GroupRef::parse_hex(group),
+        order_index: 0,
+        title: None,
+        subtitle: None,
+        icon: None,
+        always_invisible: None,
+        default_quest_shape: None,
+        default_quest_size: None,
+        default_hide_dependency_lines: None,
+        images: vec![],
+        default_min_width: None,
+        progression_mode: None,
+        consume_items: None,
+        hide_quest_details_until_startable: None,
+        hide_quest_until_deps_visible: None,
+        hide_quest_until_deps_complete: None,
+        default_repeatable_quest: None,
+        require_sequential_tasks: None,
+        autofocus_id: None,
+        quests: vec![],
+        quest_links: vec![],
+        raw: Default::default(),
+    }
 }
 
 const DATA_120: &str = r#"{
@@ -492,8 +522,10 @@ fn added_chapter_creates_only_new_file() {
     let preview = preview_quest_book_save(&inst, &book, snapshots).unwrap();
     assert!(preview.changed_files.is_empty(), "{preview:?}");
     assert_eq!(preview.added_files, vec!["chapters/added.snbt"]);
+    assert!(preview.removed_files.is_empty(), "{preview:?}");
     let saved = save_quest_book(&inst, &book, snapshots).unwrap();
     assert_eq!(saved.changed_files, vec!["chapters/added.snbt"]);
+    assert!(saved.removed_files.is_empty());
     assert_eq!(saved.reimported.book.chapters.len(), 2);
     let added_chapter = saved
         .reimported
@@ -503,6 +535,349 @@ fn added_chapter_creates_only_new_file() {
         .find(|chapter| chapter.filename == "added")
         .expect("added chapter");
     assert_eq!(added_chapter.title, Some(QuestText::line("Added Chapter")));
+}
+
+#[test]
+fn new_chapter_in_group_writes_id_filename_and_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let inst = make_instance(temp.path(), "NewChapterGroup", "1.20.1");
+    write_groups_and_table(&inst);
+    let dir = quests_dir(&inst);
+    let loaded = load_quest_book(&inst).unwrap();
+    let before_data = read_file(&dir, "data.snbt");
+    let before_groups = read_file(&dir, "chapter_groups.snbt");
+    let before_first = read_file(&dir, "chapters/getting_started.snbt");
+
+    let mut book = loaded.book.clone();
+    let mut chapter = empty_chapter("2000000000000003", "third_chapter", "1000000000000001");
+    chapter.order_index = 5;
+    chapter.title = Some(QuestText::line("Third Chapter"));
+    book.chapters.push(chapter);
+
+    let snapshots = &loaded.metadata.file_snapshots;
+    let preview = preview_quest_book_save(&inst, &book, snapshots).unwrap();
+    assert!(preview.changed_files.is_empty(), "{preview:?}");
+    assert_eq!(preview.added_files, vec!["chapters/third_chapter.snbt"]);
+    assert!(preview.removed_files.is_empty(), "{preview:?}");
+    assert!(preview.conflicts.is_empty(), "{preview:?}");
+
+    let saved = save_quest_book(&inst, &book, snapshots).unwrap();
+    assert!(saved.changed_files == vec!["chapters/third_chapter.snbt"]);
+    assert!(saved.removed_files.is_empty());
+    let added = saved
+        .reimported
+        .book
+        .chapters
+        .iter()
+        .find(|chapter| chapter.id == HexId::parse("2000000000000003").unwrap())
+        .expect("new chapter");
+    assert_eq!(added.filename, "third_chapter");
+    assert_eq!(added.group, GroupRef::parse_hex("1000000000000001"));
+    assert_eq!(added.order_index, 5);
+    assert_eq!(added.title, Some(QuestText::line("Third Chapter")));
+    let text = read_file(&dir, "chapters/third_chapter.snbt");
+    assert!(text.contains("id: \"2000000000000003\""), "{text}");
+    assert!(text.contains("filename: \"third_chapter\""), "{text}");
+    assert!(text.contains("group: \"1000000000000001\""), "{text}");
+    assert!(text.contains("order_index: 5"), "{text}");
+    assert!(text.contains("title: \"Third Chapter\""), "{text}");
+    assert_eq!(read_file(&dir, "data.snbt"), before_data);
+    assert_eq!(read_file(&dir, "chapter_groups.snbt"), before_groups);
+    assert_eq!(
+        read_file(&dir, "chapters/getting_started.snbt"),
+        before_first
+    );
+}
+
+#[test]
+fn new_modern_chapter_writes_title_to_lang() {
+    let temp = tempfile::tempdir().unwrap();
+    let inst = make_instance(temp.path(), "ModernChapter", "1.21.1");
+    write_modern_121(&inst);
+    let dir = quests_dir(&inst);
+    let loaded = load_quest_book(&inst).unwrap();
+    assert_eq!(loaded.book.profile, QuestBookProfile::Modern);
+    let before_lang = read_file(&dir, "lang/en_us.snbt");
+
+    let mut book = loaded.book.clone();
+    let mut chapter = empty_chapter("2000000000000003", "chapter_2000000000000003", "");
+    chapter.title = Some(QuestText::line("New Modern Chapter"));
+    book.chapters.push(chapter);
+
+    let snapshots = &loaded.metadata.file_snapshots;
+    let preview = preview_quest_book_save(&inst, &book, snapshots).unwrap();
+    assert!(preview.changed_files == vec!["lang/en_us.snbt"]);
+    assert_eq!(
+        preview.added_files,
+        vec!["chapters/chapter_2000000000000003.snbt"]
+    );
+    assert!(preview.removed_files.is_empty(), "{preview:?}");
+    assert!(preview.conflicts.is_empty(), "{preview:?}");
+
+    let saved = save_quest_book(&inst, &book, snapshots).unwrap();
+    assert_eq!(
+        saved.changed_files,
+        vec!["chapters/chapter_2000000000000003.snbt", "lang/en_us.snbt"]
+    );
+    assert!(saved.removed_files.is_empty());
+    let chapter_text = read_file(&dir, "chapters/chapter_2000000000000003.snbt");
+    assert!(
+        !chapter_text.contains("New Modern Chapter"),
+        "{chapter_text}"
+    );
+    assert!(
+        chapter_text.contains("id: \"2000000000000003\""),
+        "{chapter_text}"
+    );
+    assert!(
+        chapter_text.contains("filename: \"chapter_2000000000000003\""),
+        "{chapter_text}"
+    );
+    let lang_text = read_file(&dir, "lang/en_us.snbt");
+    assert!(lang_text.contains("New Modern Chapter"), "{lang_text}");
+    assert!(
+        lang_text.contains("chapter.2000000000000003.title"),
+        "{lang_text}"
+    );
+    assert!(
+        lang_text.contains("// комментарий внутри списка строк"),
+        "{lang_text}"
+    );
+    assert_ne!(lang_text, before_lang);
+    let added = saved
+        .reimported
+        .book
+        .chapters
+        .iter()
+        .find(|chapter| chapter.filename == "chapter_2000000000000003")
+        .expect("new modern chapter");
+    assert_eq!(
+        added.title,
+        Some(QuestText::LangKey(
+            "chapter.2000000000000003.title".to_string()
+        ))
+    );
+
+    // Новая группа в Modern-книге: заголовок уходит в lang, файл создаётся.
+    let mut with_group = saved.reimported.book.clone();
+    let group_id = HexId::parse("1000000000000002").unwrap();
+    with_group.chapter_groups.push(ChapterGroup {
+        id: group_id.clone(),
+        title: Some(QuestText::line("Modern Group")),
+        raw: Default::default(),
+    });
+    let snapshots = &saved.reimported.metadata.file_snapshots;
+    let preview = preview_quest_book_save(&inst, &with_group, snapshots).unwrap();
+    assert_eq!(preview.added_files, vec!["chapter_groups.snbt"]);
+    assert_eq!(preview.changed_files, vec!["lang/en_us.snbt"]);
+    let saved = save_quest_book(&inst, &with_group, snapshots).unwrap();
+    let lang_text = read_file(&dir, "lang/en_us.snbt");
+    assert!(lang_text.contains("Modern Group"), "{lang_text}");
+    assert!(
+        lang_text.contains("chapter_group.1000000000000002.title"),
+        "{lang_text}"
+    );
+    let added_group = saved
+        .reimported
+        .book
+        .chapter_groups
+        .iter()
+        .find(|group| group.id == group_id)
+        .expect("new group");
+    assert_eq!(
+        added_group.title,
+        Some(QuestText::LangKey(
+            "chapter_group.1000000000000002.title".to_string()
+        ))
+    );
+}
+
+#[test]
+fn delete_empty_chapter_removes_only_its_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let inst = make_instance(temp.path(), "DeleteEmptyChapter", "1.20.1");
+    write_groups_and_table(&inst);
+    let dir = quests_dir(&inst);
+    let loaded = load_quest_book(&inst).unwrap();
+    let before_data = read_file(&dir, "data.snbt");
+    let before_groups = read_file(&dir, "chapter_groups.snbt");
+    let before_first = read_file(&dir, "chapters/getting_started.snbt");
+    let before_table = read_file(&dir, "reward_tables/starter.snbt");
+
+    let mut book = loaded.book.clone();
+    let removed_id = HexId::parse("2000000000000002").unwrap();
+    book.chapters.retain(|chapter| chapter.id != removed_id);
+
+    let snapshots = &loaded.metadata.file_snapshots;
+    let preview = preview_quest_book_save(&inst, &book, snapshots).unwrap();
+    assert!(preview.changed_files.is_empty(), "{preview:?}");
+    assert!(preview.added_files.is_empty(), "{preview:?}");
+    assert_eq!(preview.removed_files, vec!["chapters/second_chapter.snbt"]);
+    assert!(preview.conflicts.is_empty(), "{preview:?}");
+
+    let saved = save_quest_book(&inst, &book, snapshots).unwrap();
+    assert!(saved.changed_files.is_empty(), "{saved:?}");
+    assert_eq!(saved.removed_files, vec!["chapters/second_chapter.snbt"]);
+    assert!(saved.backup_path.is_some());
+    assert!(!dir.join("chapters/second_chapter.snbt").exists());
+    assert_eq!(saved.reimported.book.chapters.len(), 1);
+    assert_eq!(read_file(&dir, "data.snbt"), before_data);
+    assert_eq!(read_file(&dir, "chapter_groups.snbt"), before_groups);
+    assert_eq!(
+        read_file(&dir, "chapters/getting_started.snbt"),
+        before_first
+    );
+    assert_eq!(read_file(&dir, "reward_tables/starter.snbt"), before_table);
+}
+
+#[test]
+fn delete_chapter_with_quests_removes_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let inst = make_instance(temp.path(), "DeleteQuestChapter", "1.20.1");
+    write_minimal_120(&inst);
+    let dir = quests_dir(&inst);
+    let loaded = load_quest_book(&inst).unwrap();
+    let before_data = read_file(&dir, "data.snbt");
+
+    let mut book = loaded.book.clone();
+    assert_eq!(book.chapters[0].quests.len(), 1);
+    book.chapters.clear();
+
+    let snapshots = &loaded.metadata.file_snapshots;
+    let preview = preview_quest_book_save(&inst, &book, snapshots).unwrap();
+    assert_eq!(preview.removed_files, vec!["chapters/getting_started.snbt"]);
+    let saved = save_quest_book(&inst, &book, snapshots).unwrap();
+    assert_eq!(saved.removed_files, vec!["chapters/getting_started.snbt"]);
+    assert!(saved.changed_files.is_empty(), "{saved:?}");
+    assert!(!dir.join("chapters/getting_started.snbt").exists());
+    assert!(saved.reimported.book.chapters.is_empty());
+    assert_eq!(read_file(&dir, "data.snbt"), before_data);
+}
+
+#[test]
+fn externally_modified_deleted_chapter_is_a_conflict() {
+    let temp = tempfile::tempdir().unwrap();
+    let inst = make_instance(temp.path(), "DeleteConflict", "1.20.1");
+    write_groups_and_table(&inst);
+    let dir = quests_dir(&inst);
+    let loaded = load_quest_book(&inst).unwrap();
+    let mut book = loaded.book.clone();
+    book.chapters
+        .retain(|chapter| chapter.filename != "second_chapter");
+
+    let external = read_file(&dir, "chapters/second_chapter.snbt")
+        .replace("Second Chapter", "External Chapter");
+    fs::write(dir.join("chapters/second_chapter.snbt"), &external).unwrap();
+
+    let snapshots = &loaded.metadata.file_snapshots;
+    let preview = preview_quest_book_save(&inst, &book, snapshots).unwrap();
+    assert!(!preview.conflicts.is_empty(), "{preview:?}");
+    assert!(preview
+        .conflicts
+        .iter()
+        .any(|message| message.contains("second_chapter.snbt")));
+    assert!(preview.removed_files.is_empty(), "{preview:?}");
+    assert!(matches!(
+        save_quest_book(&inst, &book, snapshots),
+        Err(ImportError::QuestBookConflict(_))
+    ));
+    assert_eq!(read_file(&dir, "chapters/second_chapter.snbt"), external);
+    assert!(list_quest_backups(&inst).unwrap().is_empty());
+}
+
+#[test]
+fn group_create_rename_and_delete_preserve_comments() {
+    let temp = tempfile::tempdir().unwrap();
+    let inst = make_instance(temp.path(), "GroupCrud", "1.20.1");
+    write_groups_and_table(&inst);
+    let dir = quests_dir(&inst);
+    let loaded = load_quest_book(&inst).unwrap();
+    let mut snapshots = loaded.metadata.file_snapshots.clone();
+    let mut book = loaded.book.clone();
+
+    // Создание новой группы.
+    let new_group_id = HexId::parse("1000000000000002").unwrap();
+    book.chapter_groups.push(ChapterGroup {
+        id: new_group_id.clone(),
+        title: Some(QuestText::line("New Group")),
+        raw: Default::default(),
+    });
+    let preview = preview_quest_book_save(&inst, &book, &snapshots).unwrap();
+    assert_eq!(preview.changed_files, vec!["chapter_groups.snbt"]);
+    let saved = save_quest_book(&inst, &book, &snapshots).unwrap();
+    snapshots = saved.reimported.metadata.file_snapshots.clone();
+    book = saved.reimported.book.clone();
+    assert_eq!(book.chapter_groups.len(), 2);
+    let text = read_file(&dir, "chapter_groups.snbt");
+    assert!(text.contains("// groups comment"), "{text}");
+    assert!(text.contains("New Group"), "{text}");
+    assert!(text.contains("1000000000000002"), "{text}");
+    assert_eq!(
+        book.chapter_groups
+            .iter()
+            .find(|group| group.id == new_group_id)
+            .and_then(|group| group.title.clone()),
+        Some(QuestText::line("New Group"))
+    );
+
+    // Переименование группы.
+    book.chapter_groups
+        .iter_mut()
+        .find(|group| group.id == new_group_id)
+        .unwrap()
+        .title = Some(QuestText::line("Renamed Group"));
+    let saved = save_quest_book(&inst, &book, &snapshots).unwrap();
+    snapshots = saved.reimported.metadata.file_snapshots.clone();
+    book = saved.reimported.book.clone();
+    assert_eq!(saved.changed_files, vec!["chapter_groups.snbt"]);
+    let text = read_file(&dir, "chapter_groups.snbt");
+    assert!(text.contains("// groups comment"), "{text}");
+    assert!(text.contains("Renamed Group"), "{text}");
+    assert!(!text.contains("New Group"), "{text}");
+
+    // Удаление группы без глав.
+    book.chapter_groups.retain(|group| group.id != new_group_id);
+    let preview = preview_quest_book_save(&inst, &book, &snapshots).unwrap();
+    assert_eq!(preview.changed_files, vec!["chapter_groups.snbt"]);
+    let saved = save_quest_book(&inst, &book, &snapshots).unwrap();
+    snapshots = saved.reimported.metadata.file_snapshots.clone();
+    book = saved.reimported.book.clone();
+    assert_eq!(book.chapter_groups.len(), 1);
+    let text = read_file(&dir, "chapter_groups.snbt");
+    assert!(text.contains("// groups comment"), "{text}");
+    assert!(!text.contains("1000000000000002"), "{text}");
+
+    // Удаление последней группы: её глава переходит в «Без группы».
+    book.chapter_groups.clear();
+    for chapter in &mut book.chapters {
+        if chapter.group.target.as_ref() == Some(&HexId::parse("1000000000000001").unwrap()) {
+            chapter.group = GroupRef::default_group();
+        }
+    }
+    let preview = preview_quest_book_save(&inst, &book, &snapshots).unwrap();
+    assert_eq!(
+        preview.changed_files,
+        vec!["chapter_groups.snbt", "chapters/second_chapter.snbt"]
+    );
+    let saved = save_quest_book(&inst, &book, &snapshots).unwrap();
+    assert!(saved.reimported.book.chapter_groups.is_empty());
+    let moved = saved
+        .reimported
+        .book
+        .chapters
+        .iter()
+        .find(|chapter| chapter.filename == "second_chapter")
+        .expect("second chapter");
+    assert_eq!(moved.group, GroupRef::default_group());
+    let text = read_file(&dir, "chapter_groups.snbt");
+    assert!(text.contains("// groups comment"), "{text}");
+    assert!(!text.contains("1000000000000001"), "{text}");
+    let chapter_text = read_file(&dir, "chapters/second_chapter.snbt");
+    assert!(chapter_text.contains("group: \"\""), "{chapter_text}");
+    assert!(
+        chapter_text.contains("unknown_second: 1b"),
+        "{chapter_text}"
+    );
 }
 
 #[test]

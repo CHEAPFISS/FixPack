@@ -606,12 +606,14 @@ export interface LoadedQuestBook {
 export interface QuestSavePreview {
   changedFiles: string[];
   addedFiles: string[];
+  removedFiles: string[];
   conflicts: string[];
 }
 
 export interface QuestSaveResult {
   backupPath: string | null;
   changedFiles: string[];
+  removedFiles: string[];
   reimported: LoadedQuestBook;
   /** Результат повторной валидации перечитанной книги (без индекса). */
   issues: QuestIssue[];

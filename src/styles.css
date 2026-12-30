@@ -1398,10 +1398,66 @@ button {
   max-width: none;
 }
 
+.quest-sidebar-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.quest-sidebar-actions .btn {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
 .quest-group {
   display: flex;
   flex-direction: column;
   gap: 3px;
+}
+
+.quest-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.quest-group-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.quest-chapter-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.quest-chapter-row .quest-chapter-btn {
+  flex: 1;
+  min-width: 0;
+}
+
+.quest-icon-small {
+  font-size: 14px;
+  padding: 0 3px;
+  color: var(--text-dim);
+}
+
+.quest-icon-small:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.quest-icon-small:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.quest-chapter-hint {
+  font-size: 11.5px;
+  line-height: 1.4;
 }
 
 .quest-group-title {

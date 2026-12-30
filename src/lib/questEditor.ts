@@ -1,4 +1,7 @@
 import type {
+  Chapter,
+  ChapterGroup,
+  GroupRef,
   ItemStackValue,
   ItemTaskFields,
   LangEntry,
@@ -332,6 +335,112 @@ export function setItemId(
 // ---------------------------------------------------------------------------
 // Constructors for new objects
 // ---------------------------------------------------------------------------
+
+export function groupRefFromId(groupId: string): GroupRef {
+  const trimmed = groupId.trim();
+  return {
+    target: isValidHexId(trimmed) ? trimmed : null,
+    raw: trimmed,
+  };
+}
+
+export function groupKeyOf(group: GroupRef): string {
+  return (group.target ?? group.raw.trim()).toUpperCase();
+}
+
+/** Deterministic safe filename for a new chapter (`chapter_<hex>`), unique
+ * against existing chapter filenames. */
+export function chapterFilenameFor(
+  id: string,
+  existingFilenames: Iterable<string>,
+): string {
+  const taken = new Set(existingFilenames);
+  const base = `chapter_${id.toLowerCase()}`;
+  // Суффикс _2… — защита от дубля filename (для FTB Quests фатален).
+  let candidate = base;
+  let suffix = 2;
+  while (taken.has(candidate)) {
+    candidate = `${base}_${suffix}`;
+    suffix += 1;
+  }
+  return candidate;
+}
+
+export function nextChapterOrderIndex(book: QuestBook, groupId: string): number {
+  const key = groupId.trim().toUpperCase();
+  const siblings = book.chapters.filter(
+    (chapter) => groupKeyOf(chapter.group) === key,
+  );
+  if (siblings.length === 0) {
+    return 0;
+  }
+  return Math.max(...siblings.map((chapter) => chapter.orderIndex)) + 1;
+}
+
+export function createChapter(
+  id: string,
+  filename: string,
+  groupId: string,
+  orderIndex: number,
+): Chapter {
+  return {
+    id,
+    filename,
+    group: groupRefFromId(groupId),
+    orderIndex,
+    title: { inline: ["Новая глава"] },
+    subtitle: null,
+    icon: null,
+    alwaysInvisible: null,
+    defaultQuestShape: null,
+    defaultQuestSize: null,
+    defaultHideDependencyLines: null,
+    images: [],
+    defaultMinWidth: null,
+    progressionMode: null,
+    consumeItems: null,
+    hideQuestDetailsUntilStartable: null,
+    hideQuestUntilDepsVisible: null,
+    hideQuestUntilDepsComplete: null,
+    defaultRepeatableQuest: null,
+    requireSequentialTasks: null,
+    autofocusId: null,
+    quests: [],
+    questLinks: [],
+    raw: { entries: [] },
+  };
+}
+
+export function createChapterGroup(id: string): ChapterGroup {
+  return {
+    id,
+    title: { inline: ["Новая группа"] },
+    raw: { entries: [] },
+  };
+}
+
+export function removeChapter(book: QuestBook, chapterId: string): QuestBook {
+  return {
+    ...book,
+    chapters: book.chapters.filter((chapter) => chapter.id !== chapterId),
+  };
+}
+
+/** Removes a group and moves its chapters to the default (empty) group. */
+export function removeChapterGroup(book: QuestBook, groupId: string): QuestBook {
+  const key = groupId.trim().toUpperCase();
+  return {
+    ...book,
+    chapterGroups: book.chapterGroups.filter(
+      (group) => group.id.toUpperCase() !== key,
+    ),
+    chapters: book.chapters.map((chapter) =>
+      groupKeyOf(chapter.group) === key
+        ? { ...chapter, group: groupRefFromId("") }
+        : chapter,
+    ),
+  };
+}
 
 export function createQuest(id: string, x: number, y: number): Quest {
   return {
